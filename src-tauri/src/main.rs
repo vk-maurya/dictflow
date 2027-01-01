@@ -62,6 +62,24 @@ use crate::perm::{get_permissions, request_permission};
 use crate::state::AppState;
 use crate::sys::{open_accessibility_settings, open_input_monitoring_settings, open_mic_settings};
 
+/// Start a hotkey-owned take and announce it to the UI. Shared by the toggle,
+/// double-tap and hold starts.
+fn start_hotkey_recording(app: &tauri::AppHandle) {
+    let st: State<'_, Mutex<AppState>> = app.state();
+    let mut guard = st.lock().unwrap();
+    let preferred = guard.settings.audio_device.clone();
+    match crate::audio::start_recording(&mut guard) {
+        Ok(choice) => {
+            guard.hotkey_owned = true;
+            drop(guard);
+            crate::dictation::emit_device_fallback(app, preferred.as_deref(), &choice);
+            let _ = app.emit("dictflow://recording", true);
+            crate::dictation::spawn_record_ticker(app.clone());
+        }
+        Err(e) => log::error!("hotkey record failed: {e:#}"),
+    }
+}
+
 pub fn run() {
     #[cfg(target_os = "macos")]
     crate::sys::relaunch_from_app_bundle_if_needed();
@@ -253,25 +271,7 @@ pub fn run() {
                                             Err(e) => log::error!("dictation error: {e}"),
                                         }
                                     } else {
-                                        let st: State<'_, Mutex<AppState>> = hk_app.state();
-                                        let mut guard = st.lock().unwrap();
-                                        let preferred = guard.settings.audio_device.clone();
-                                        match crate::audio::start_recording(&mut guard) {
-                                            Ok(choice) => {
-                                                guard.hotkey_owned = true;
-                                                drop(guard);
-                                                crate::dictation::emit_device_fallback(
-                                                    &hk_app,
-                                                    preferred.as_deref(),
-                                                    &choice,
-                                                );
-                                                let _ = hk_app.emit("dictflow://recording", true);
-                                                crate::dictation::spawn_record_ticker(
-                                                    hk_app.clone(),
-                                                );
-                                            }
-                                            Err(e) => log::error!("hotkey record failed: {e:#}"),
-                                        }
+                                        start_hotkey_recording(&hk_app);
                                     }
                                 }
                                 "double_tap" => {
@@ -294,28 +294,7 @@ pub fn run() {
                                         if is_double {
                                             // Second tap within 500 ms → start continuous dictation.
                                             last_tap_end = None;
-                                            let st: State<'_, Mutex<AppState>> = hk_app.state();
-                                            let mut guard = st.lock().unwrap();
-                                            let preferred = guard.settings.audio_device.clone();
-                                            match crate::audio::start_recording(&mut guard) {
-                                                Ok(choice) => {
-                                                    guard.hotkey_owned = true;
-                                                    drop(guard);
-                                                    crate::dictation::emit_device_fallback(
-                                                        &hk_app,
-                                                        preferred.as_deref(),
-                                                        &choice,
-                                                    );
-                                                    let _ =
-                                                        hk_app.emit("dictflow://recording", true);
-                                                    crate::dictation::spawn_record_ticker(
-                                                        hk_app.clone(),
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    log::error!("hotkey record failed: {e:#}")
-                                                }
-                                            }
+                                            start_hotkey_recording(&hk_app);
                                         }
                                         // else: first tap — wait for possible second tap (handled in Released).
                                     }
@@ -323,25 +302,7 @@ pub fn run() {
                                 _ => {
                                     // "hold" (default): Pressed starts, Released stops.
                                     if !recording {
-                                        let st: State<'_, Mutex<AppState>> = hk_app.state();
-                                        let mut guard = st.lock().unwrap();
-                                        let preferred = guard.settings.audio_device.clone();
-                                        match crate::audio::start_recording(&mut guard) {
-                                            Ok(choice) => {
-                                                guard.hotkey_owned = true;
-                                                drop(guard);
-                                                crate::dictation::emit_device_fallback(
-                                                    &hk_app,
-                                                    preferred.as_deref(),
-                                                    &choice,
-                                                );
-                                                let _ = hk_app.emit("dictflow://recording", true);
-                                                crate::dictation::spawn_record_ticker(
-                                                    hk_app.clone(),
-                                                );
-                                            }
-                                            Err(e) => log::error!("hotkey record failed: {e:#}"),
-                                        }
+                                        start_hotkey_recording(&hk_app);
                                     }
                                 }
                             }
