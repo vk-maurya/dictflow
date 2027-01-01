@@ -10,8 +10,8 @@ use tauri::{Emitter, Manager, State};
 use crate::audio::{finish_recording, start_recording, stop_and_save_wav};
 use crate::devices;
 use crate::engine::{
-    polish_cfg, run_file_transcription, run_segmented, run_transcription, segment_stt, SttSettings,
-    TranscribeInput,
+    polish_cfg, run_file_transcription, run_segmented, run_transcription, segment_stt,
+    SttSettings, TranscribeInput, TranscriptResult,
 };
 use crate::overlay;
 use crate::paste::{paste_target_for, paste_text, remember_paste_target};
@@ -300,6 +300,48 @@ pub(crate) fn cancel_dictation(
     Ok("cancelled".to_owned())
 }
 
+/// Snapshot the settings the transcription pipeline needs for `wav_path`.
+fn transcribe_input(s: &AppState, wav_path: PathBuf) -> TranscribeInput {
+    TranscribeInput {
+        wav_path,
+        model_id: s.settings.model_id.clone(),
+        language: s.settings.language.clone(),
+        cleanup: s.settings.cleanup.clone(),
+        translate: s.settings.translate,
+        data_dir: s.data_dir.clone(),
+        dictionary: text::load_dictionary(&s.data_dir),
+        polish: polish_cfg(&s.settings, &s.data_dir),
+        s1_runtime: s.s1_runtime.clone(),
+    }
+}
+
+/// Unwrap a `spawn_blocking` transcription task: stop the transcribing flag,
+/// remove the take's WAV on blank audio, and announce any cleanup fallback.
+/// The caller decides what to do with an empty transcript.
+fn finish_transcribe_task(
+    app: &tauri::AppHandle,
+    wav_path: &Path,
+    result: Result<anyhow::Result<TranscriptResult>, tokio::task::JoinError>,
+) -> Result<TranscriptResult, String> {
+    set_transcribing(app, false);
+    let result = result
+        .map_err(|e| format!("transcription task failed: {e}"))
+        .and_then(|r| r.map_err(|e| format!("{e:#}")));
+    let result = match result {
+        Ok(result) => result,
+        Err(e) => {
+            if devices::is_blank_audio_error(&e) {
+                let _ = std::fs::remove_file(wav_path);
+            }
+            return Err(e);
+        }
+    };
+    if let Some(note) = &result.cleanup_note {
+        let _ = app.emit("dictflow://cleanup-fallback", note.clone());
+    }
+    Ok(result)
+}
+
 pub(crate) fn last_text(state: &AppState) -> Option<String> {
     state
         .history
@@ -344,21 +386,10 @@ pub(crate) async fn stop_transcribe(
         let take = finish_recording(&mut s).map_err(|e| e.to_string())?;
         let (wav, duration_secs, segments) = (take.wav_path, take.duration_secs, take.segments);
         s.transcribing = true;
-        let model_id = s.settings.model_id.clone();
         let history_model = active_speech_id(&s.settings);
         let cleanup = s.settings.cleanup.clone();
         let audio = wav.display().to_string();
-        let input = TranscribeInput {
-            wav_path: wav,
-            model_id: model_id.clone(),
-            language: s.settings.language.clone(),
-            cleanup: cleanup.clone(),
-            translate: s.settings.translate,
-            data_dir: s.data_dir.clone(),
-            dictionary: text::load_dictionary(&s.data_dir),
-            polish: polish_cfg(&s.settings, &s.data_dir),
-            s1_runtime: s.s1_runtime.clone(),
-        };
+        let input = transcribe_input(&s, wav);
         (
             input,
             s.transcriber.clone(),
@@ -380,20 +411,7 @@ pub(crate) async fn stop_transcribe(
         None => run_transcription(&input, &parakeet),
     })
     .await;
-    set_transcribing(app, false);
-    let result = result
-        .map_err(|e| format!("transcription task failed: {e}"))
-        .and_then(|r| r.map_err(|e| format!("{e:#}")));
-    if let Err(e) = &result {
-        if devices::is_blank_audio_error(e) {
-            let _ = std::fs::remove_file(&wav_for_cleanup);
-        }
-        return Err(e.clone());
-    }
-    let result = result.unwrap();
-    if let Some(note) = &result.cleanup_note {
-        let _ = app.emit("dictflow://cleanup-fallback", note.clone());
-    }
+    let result = finish_transcribe_task(app, &wav_for_cleanup, result)?;
     let text = result.text.clone();
     if text.is_empty() {
         let _ = std::fs::remove_file(&wav_for_cleanup);
@@ -471,17 +489,7 @@ pub(crate) async fn transcribe_file(
             .settings
             .segment_dictation
             .then(|| SttSettings::from_settings(&s.settings, &s.data_dir).segment_cfg());
-        let input = TranscribeInput {
-            wav_path: owned.clone(),
-            model_id: s.settings.model_id.clone(),
-            language: s.settings.language.clone(),
-            cleanup: s.settings.cleanup.clone(),
-            translate: s.settings.translate,
-            data_dir: s.data_dir.clone(),
-            dictionary: text::load_dictionary(&s.data_dir),
-            polish: polish_cfg(&s.settings, &s.data_dir),
-            s1_runtime: s.s1_runtime.clone(),
-        };
+        let input = transcribe_input(&s, owned.clone());
         (
             input,
             s.transcriber.clone(),
@@ -493,20 +501,7 @@ pub(crate) async fn transcribe_file(
     let result =
         tokio::task::spawn_blocking(move || run_file_transcription(&input, &parakeet, segmenting))
             .await;
-    set_transcribing(&app, false);
-    let result = result
-        .map_err(|e| format!("transcription task failed: {e}"))
-        .and_then(|r| r.map_err(|e| format!("{e:#}")));
-    if let Err(e) = &result {
-        if devices::is_blank_audio_error(e) {
-            let _ = std::fs::remove_file(&owned);
-        }
-        return Err(e.clone());
-    }
-    let result = result.unwrap();
-    if let Some(note) = &result.cleanup_note {
-        let _ = app.emit("dictflow://cleanup-fallback", note.clone());
-    }
+    let result = finish_transcribe_task(&app, &owned, result)?;
     if result.text.is_empty() {
         let _ = std::fs::remove_file(&owned);
         return Ok("nothing to save after cleanup".to_owned());
