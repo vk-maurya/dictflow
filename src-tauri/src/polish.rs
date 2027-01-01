@@ -633,30 +633,6 @@ pub fn transcribe_openai(
         .context("empty audio transcript")
 }
 
-#[allow(dead_code)]
-pub fn ping_llm(
-    backend: &str,
-    base_url: &str,
-    api_key: &str,
-    model: &str,
-    timeout_ms: u64,
-) -> Result<String> {
-    match polish(&PolishArgs {
-        backend,
-        base_url,
-        api_key,
-        model,
-        preset: "clean",
-        custom_prompt: "",
-        temperature: 0.0,
-        timeout_ms,
-        text: "ping",
-    })? {
-        Some(text) => Ok(text),
-        None => anyhow::bail!("LLM returned empty"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
