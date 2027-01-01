@@ -199,7 +199,7 @@ async fn download_verified(
         if received.saturating_sub(last_emit) >= 256 * 1024 {
             last_emit = received;
             let _ = app.emit(
-                "dictflow://download-progress",
+                crate::events::DOWNLOAD_PROGRESS,
                 DownloadProgress {
                     model_id: model_id.to_owned(),
                     file: file.clone(),
@@ -407,7 +407,7 @@ pub(crate) async fn download_text_model(
     state.lock().unwrap().downloading.remove(text_models::S1_ID);
     if result.is_ok() {
         let _ = app.emit(
-            "dictflow://download-progress",
+            crate::events::DOWNLOAD_PROGRESS,
             DownloadProgress {
                 model_id: text_models::S1_ID.to_owned(),
                 file: "done".to_owned(),
@@ -476,7 +476,7 @@ pub(crate) async fn download_model(
                 downloaded_mb += dest.metadata().map(|m| m.len()).unwrap_or(0) / 1_000_000;
                 continue;
             }
-            let _ = app.emit("dictflow://download", format!("downloading {}…", file.name));
+            let _ = app.emit(crate::events::DOWNLOAD, format!("downloading {}…", file.name));
             let resp = reqwest::get(&file.url).await.map_err(|e| e.to_string())?;
             if !resp.status().is_success() {
                 return Err(format!(
@@ -509,7 +509,7 @@ pub(crate) async fn download_model(
                 if received - last_emit >= 256 * 1024 {
                     last_emit = received;
                     let _ = app.emit(
-                        "dictflow://download-progress",
+                        crate::events::DOWNLOAD_PROGRESS,
                         DownloadProgress {
                             model_id: id.clone(),
                             file: file.name.clone(),
@@ -539,7 +539,7 @@ pub(crate) async fn download_model(
                 transcriber.preload(&id);
             }
             let _ = app.emit(
-                "dictflow://download-progress",
+                crate::events::DOWNLOAD_PROGRESS,
                 DownloadProgress {
                     model_id: id.clone(),
                     file: "done".to_owned(),
@@ -971,7 +971,7 @@ pub(crate) async fn test_audio_api(app: tauri::AppHandle) -> Result<String, Stri
         start_recording(&mut s).map_err(|e| e.to_string())?;
         (s.settings.clone(), s.data_dir.clone())
     };
-    let _ = app.emit("dictflow://recording", true);
+    let _ = app.emit(crate::events::RECORDING, true);
     spawn_record_ticker(app.clone());
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let wav = {
@@ -983,7 +983,7 @@ pub(crate) async fn test_audio_api(app: tauri::AppHandle) -> Result<String, Stri
         let (wav, _) = stop_and_save_wav(&mut s).map_err(|e| e.to_string())?;
         wav
     };
-    let _ = app.emit("dictflow://recording", false);
+    let _ = app.emit(crate::events::RECORDING, false);
     let cfg = polish_cfg(&settings, &dir);
     let samples = match text::load_wav_mono_16k(&wav) {
         Ok(s) => s,

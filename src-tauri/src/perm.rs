@@ -63,13 +63,13 @@ pub(crate) fn spawn_watcher(app: AppHandle) {
     {
         tauri::async_runtime::spawn(async move {
             let mut last = status(&app);
-            let _ = app.emit("dictflow://permissions", last.clone());
+            let _ = app.emit(crate::events::PERMISSIONS, last.clone());
             let boot = std::time::Instant::now();
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                 let now = status(&app);
                 if now != last {
-                    let _ = app.emit("dictflow://permissions", now.clone());
+                    let _ = app.emit(crate::events::PERMISSIONS, now.clone());
                     last = now.clone();
                 }
                 if boot.elapsed() < std::time::Duration::from_secs(3) {
@@ -79,7 +79,7 @@ pub(crate) fn spawn_watcher(app: AppHandle) {
                     crate::hotkey::retry_macos_taps(&app);
                     let now = status(&app);
                     if now != last {
-                        let _ = app.emit("dictflow://permissions", now.clone());
+                        let _ = app.emit(crate::events::PERMISSIONS, now.clone());
                         last = now.clone();
                     }
                     if !now.talk_key_live && should_relaunch_for_taps(&app) {

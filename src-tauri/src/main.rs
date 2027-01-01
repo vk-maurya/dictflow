@@ -20,6 +20,7 @@ mod devices;
 mod dictation;
 mod email;
 mod engine;
+mod events;
 mod focus;
 mod format;
 mod fsutil;
@@ -73,7 +74,7 @@ fn start_hotkey_recording(app: &tauri::AppHandle) {
             guard.hotkey_owned = true;
             drop(guard);
             crate::dictation::emit_device_fallback(app, preferred.as_deref(), &choice);
-            let _ = app.emit("dictflow://recording", true);
+            let _ = app.emit(crate::events::RECORDING, true);
             crate::dictation::spawn_record_ticker(app.clone());
         }
         Err(e) => log::error!("hotkey record failed: {e:#}"),
@@ -347,7 +348,7 @@ pub fn run() {
                                 match crate::dictation::cancel_recording(&mut guard) {
                                     Ok(()) => {
                                         drop(guard);
-                                        let _ = hk_app.emit("dictflow://recording", false);
+                                        let _ = hk_app.emit(crate::events::RECORDING, false);
                                         log::info!("dictation cancelled (other key pressed)");
                                     }
                                     Err(e) => log::error!("dictation cancel failed: {e:#}"),
@@ -366,7 +367,7 @@ pub fn run() {
                                 match crate::dictation::cancel_recording(&mut guard) {
                                     Ok(()) => {
                                         drop(guard);
-                                        let _ = hk_app.emit("dictflow://recording", false);
+                                        let _ = hk_app.emit(crate::events::RECORDING, false);
                                         log::info!("dictation cancelled (Esc)");
                                     }
                                     Err(e) => log::error!("dictation cancel failed: {e:#}"),

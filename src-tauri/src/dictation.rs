@@ -53,7 +53,7 @@ pub(crate) fn set_transcribing(app: &tauri::AppHandle, on: bool) {
     if let Ok(mut s) = app.state::<Mutex<AppState>>().lock() {
         s.transcribing = on;
     }
-    let _ = app.emit("dictflow://transcribing", on);
+    let _ = app.emit(crate::events::TRANSCRIBING, on);
 }
 
 pub(crate) fn emit_device_fallback(
@@ -63,7 +63,7 @@ pub(crate) fn emit_device_fallback(
 ) {
     if choice.fell_back {
         let _ = app.emit(
-            "dictflow://device-fallback",
+            crate::events::DEVICE_FALLBACK,
             DeviceFallback {
                 from: preferred.unwrap_or("").to_owned(),
                 to: choice.name.clone(),
@@ -104,7 +104,7 @@ pub(crate) fn spawn_record_ticker(app: tauri::AppHandle) {
             };
             let (level, bins, elapsed, stream_err, cap) = snap;
             let _ = app.emit(
-                "dictflow://level",
+                crate::events::LEVEL,
                 LevelEvent {
                     peak: level.peak,
                     rms: level.rms,
@@ -119,9 +119,9 @@ pub(crate) fn spawn_record_ticker(app: tauri::AppHandle) {
                         let _ = cancel_recording(&mut guard);
                     }
                 }
-                let _ = app.emit("dictflow://recording", false);
+                let _ = app.emit(crate::events::RECORDING, false);
                 let _ = app.emit(
-                    "dictflow://device-fallback",
+                    crate::events::DEVICE_FALLBACK,
                     DeviceFallback {
                         from: String::new(),
                         to: "stream error — take discarded".to_owned(),
@@ -132,7 +132,7 @@ pub(crate) fn spawn_record_ticker(app: tauri::AppHandle) {
             match session::session_tick(elapsed, warned, cap) {
                 session::SessionTick::Warn => {
                     warned = true;
-                    let _ = app.emit("dictflow://session-warn", ());
+                    let _ = app.emit(crate::events::SESSION_WARN, ());
                 }
                 session::SessionTick::Cap => {
                     let st: State<'_, Mutex<AppState>> = app.state();
@@ -295,8 +295,8 @@ pub(crate) fn cancel_dictation(
     cancel_recording(&mut s).map_err(|e| e.to_string())?;
     s.transcribing = false;
     drop(s);
-    let _ = app.emit("dictflow://recording", false);
-    let _ = app.emit("dictflow://transcribing", false);
+    let _ = app.emit(crate::events::RECORDING, false);
+    let _ = app.emit(crate::events::TRANSCRIBING, false);
     Ok("cancelled".to_owned())
 }
 
@@ -337,7 +337,7 @@ fn finish_transcribe_task(
         }
     };
     if let Some(note) = &result.cleanup_note {
-        let _ = app.emit("dictflow://cleanup-fallback", note.clone());
+        let _ = app.emit(crate::events::CLEANUP_FALLBACK, note.clone());
     }
     Ok(result)
 }
@@ -366,7 +366,7 @@ pub(crate) async fn toggle_recording(
         s.hotkey_owned = false;
         drop(s);
         emit_device_fallback(&app, preferred.as_deref(), &choice);
-        let _ = app.emit("dictflow://recording", true);
+        let _ = app.emit(crate::events::RECORDING, true);
         spawn_record_ticker(app.clone());
         return Ok("recording… press hotkey again to transcribe".to_owned());
     }
@@ -401,7 +401,7 @@ pub(crate) async fn stop_transcribe(
         )
     };
     set_transcribing(app, true);
-    let _ = app.emit("dictflow://recording", false);
+    let _ = app.emit(crate::events::RECORDING, false);
 
     // STT + post-processing can take seconds (model load, inference) — keep it
     // off the async runtime. A segmented take only has its tail left to decode.
@@ -431,8 +431,8 @@ pub(crate) async fn stop_transcribe(
         });
         (s.settings.auto_paste, s.paste_target)
     };
-    let _ = app.emit("dictflow://history-updated", ());
-    let _ = app.emit("dictflow://committed", committed(text.clone()));
+    let _ = app.emit(crate::events::HISTORY_UPDATED, ());
+    let _ = app.emit(crate::events::COMMITTED, committed(text.clone()));
 
     if !auto_paste {
         return Ok(format!(
@@ -476,7 +476,7 @@ pub(crate) async fn transcribe_file(
             .unwrap_or(0);
         dir.join(format!("file-{stamp}.wav"))
     };
-    let _ = app.emit("dictflow://transcribing", true);
+    let _ = app.emit(crate::events::TRANSCRIBING, true);
     // Copy into our recordings folder: playback keeps working if the original
     // moves, and the webview can load it back by file name.
     if let Err(error) = std::fs::copy(&path, &owned) {
@@ -520,8 +520,8 @@ pub(crate) async fn transcribe_file(
             cleanup,
         });
     }
-    let _ = app.emit("dictflow://history-updated", ());
-    let _ = app.emit("dictflow://committed", committed(result.text.clone()));
+    let _ = app.emit(crate::events::HISTORY_UPDATED, ());
+    let _ = app.emit(crate::events::COMMITTED, committed(result.text.clone()));
     Ok(result.text)
 }
 

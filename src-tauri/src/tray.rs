@@ -343,7 +343,7 @@ fn apply_overlay_visibility_inner(app: &tauri::AppHandle) {
             show_overlay_frame(&win, frame);
         }
     }
-    let _ = app.emit("dictflow://overlay-edge", settings.overlay_edge);
+    let _ = app.emit(crate::events::OVERLAY_EDGE, settings.overlay_edge);
 }
 
 fn prepare_overlay_window(win: &tauri::WebviewWindow) {
