@@ -155,14 +155,19 @@ fn migrate_file_secrets(data_dir: &Path) {
 
 pub fn mask_key(key: &str) -> String {
     let t = key.trim();
-    if t.len() <= 8 {
-        return if t.is_empty() {
+    // Count characters, not bytes: keys may contain non-ASCII text, and
+    // slicing at byte offsets 4 / len-4 could land inside a multi-byte char.
+    let chars = t.chars().count();
+    if chars <= 8 {
+        return if chars == 0 {
             String::new()
         } else {
             "••••".into()
         };
     }
-    format!("{}…{}", &t[..4], &t[t.len() - 4..])
+    let head: String = t.chars().take(4).collect();
+    let tail: String = t.chars().skip(chars - 4).collect();
+    format!("{head}…{tail}")
 }
 
 pub fn join_url(base: &str, path: &str) -> String {
@@ -782,7 +787,26 @@ mod tests {
     #[test]
     fn masks_keys() {
         assert_eq!(mask_key(""), "");
+        assert_eq!(mask_key("   "), "");
+        assert_eq!(mask_key("short"), "••••");
+        assert_eq!(mask_key("12345678"), "••••");
         assert_eq!(mask_key("sk-abcdefghij"), "sk-a…ghij");
+        assert_eq!(mask_key("  123456789  "), "1234…6789");
+    }
+
+    #[test]
+    fn masks_multibyte_keys_on_char_boundaries() {
+        // Cyrillic: 2 bytes per char, so byte offsets 4 and len-4 are mid-char.
+        assert_eq!(mask_key("ключ-abcdefghijkl"), "ключ…ijkl");
+        assert_eq!(mask_key("абвгдежзий"), "абвг…жзий"); // 10 chars > 8
+        assert_eq!(mask_key("абвгдежз"), "••••"); // exactly 8 chars
+        // Japanese: 3 bytes per char.
+        assert_eq!(mask_key("日本語の秘密キーです"), "日本語の…キーです");
+        // Emoji: 4 bytes per char.
+        assert_eq!(mask_key("🔑🔑🔑🔑secret🔑🔑🔑🔑"), "🔑🔑🔑🔑…🔑🔑🔑🔑");
+        // Mixed: 9 chars is the first length that masks.
+        assert_eq!(mask_key("abcdefghж"), "abcd…fghж");
+        assert_eq!(mask_key("abcdefgж"), "••••");
     }
 
     #[test]

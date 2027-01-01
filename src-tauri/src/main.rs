@@ -248,133 +248,10 @@ pub fn run() {
                 let mut last_tap_end: Option<std::time::Instant> = None;
 
                 while let Some(edge) = hk_rx.recv().await {
-                    match edge {
-                        crate::hotkey::TalkEdge::Pressed => {
-                            let (mode, recording, transcribing) = {
-                                let s: State<'_, Mutex<AppState>> = hk_app.state();
-                                let guard = s.lock().unwrap();
-                                (
-                                    guard.settings.recording_mode.clone(),
-                                    guard.recording,
-                                    guard.transcribing,
-                                )
-                            };
-                            if transcribing {
-                                log::info!("hotkey ignored while transcription is in progress");
-                                continue;
-                            }
-                            match mode.as_str() {
-                                "toggle" => {
-                                    if recording {
-                                        let st: State<'_, Mutex<AppState>> = hk_app.state();
-                                        match crate::dictation::stop_transcribe(&hk_app, st).await {
-                                            Ok(msg) => log::info!("dictation: {msg}"),
-                                            Err(e) => log::error!("dictation error: {e}"),
-                                        }
-                                    } else {
-                                        start_hotkey_recording(&hk_app);
-                                    }
-                                }
-                                "double_tap" => {
-                                    if recording {
-                                        // Any press stops continuous recording.
-                                        let st: State<'_, Mutex<AppState>> = hk_app.state();
-                                        match crate::dictation::stop_transcribe(&hk_app, st).await {
-                                            Ok(msg) => {
-                                                log::info!("dictation (double-tap stop): {msg}")
-                                            }
-                                            Err(e) => log::error!("dictation error: {e}"),
-                                        }
-                                        last_tap_end = None;
-                                    } else {
-                                        let is_double = last_tap_end
-                                            .map(|t| {
-                                                t.elapsed() < std::time::Duration::from_millis(500)
-                                            })
-                                            .unwrap_or(false);
-                                        if is_double {
-                                            // Second tap within 500 ms → start continuous dictation.
-                                            last_tap_end = None;
-                                            start_hotkey_recording(&hk_app);
-                                        }
-                                        // else: first tap — wait for possible second tap (handled in Released).
-                                    }
-                                }
-                                _ => {
-                                    // "hold" (default): Pressed starts, Released stops.
-                                    if !recording {
-                                        start_hotkey_recording(&hk_app);
-                                    }
-                                }
-                            }
-                        }
-                        crate::hotkey::TalkEdge::Released => {
-                            let (mode, recording, owned) = {
-                                let s: State<'_, Mutex<AppState>> = hk_app.state();
-                                let guard = s.lock().unwrap();
-                                (
-                                    guard.settings.recording_mode.clone(),
-                                    guard.recording,
-                                    guard.hotkey_owned,
-                                )
-                            };
-                            match mode.as_str() {
-                                "hold" => {
-                                    if recording && owned {
-                                        let st: State<'_, Mutex<AppState>> = hk_app.state();
-                                        match crate::dictation::stop_transcribe(&hk_app, st).await {
-                                            Ok(msg) => log::info!("dictation: {msg}"),
-                                            Err(e) => log::error!("dictation error: {e}"),
-                                        }
-                                    }
-                                }
-                                // Record when the key came back up so we can
-                                // detect a second tap within 500 ms.
-                                "double_tap" if !recording => {
-                                    last_tap_end = Some(std::time::Instant::now());
-                                }
-                                _ => {} // "toggle": nothing to do on release
-                            }
-                        }
-                        crate::hotkey::TalkEdge::Cancel => {
-                            let owned = {
-                                let s: State<'_, Mutex<AppState>> = hk_app.state();
-                                let guard = s.lock().unwrap();
-                                guard.recording && guard.hotkey_owned
-                            };
-                            if owned {
-                                let st: State<'_, Mutex<AppState>> = hk_app.state();
-                                let mut guard = st.lock().unwrap();
-                                match crate::dictation::cancel_recording(&mut guard) {
-                                    Ok(()) => {
-                                        drop(guard);
-                                        let _ = hk_app.emit(crate::events::RECORDING, false);
-                                        log::info!("dictation cancelled (other key pressed)");
-                                    }
-                                    Err(e) => log::error!("dictation cancel failed: {e:#}"),
-                                }
-                            }
-                        }
-                        crate::hotkey::TalkEdge::Escape => {
-                            let recording = {
-                                let s: State<'_, Mutex<AppState>> = hk_app.state();
-                                let rec = s.lock().unwrap().recording;
-                                rec
-                            };
-                            if recording {
-                                let st: State<'_, Mutex<AppState>> = hk_app.state();
-                                let mut guard = st.lock().unwrap();
-                                match crate::dictation::cancel_recording(&mut guard) {
-                                    Ok(()) => {
-                                        drop(guard);
-                                        let _ = hk_app.emit(crate::events::RECORDING, false);
-                                        log::info!("dictation cancelled (Esc)");
-                                    }
-                                    Err(e) => log::error!("dictation cancel failed: {e:#}"),
-                                }
-                            }
-                        }
-                    }
+                    // Contain any panic to this edge: a single failing handler
+                    // must never kill the consumer loop and every talk key.
+                    let fut = handle_talk_edge(&hk_app, edge, &mut last_tap_end);
+                    run_edge_guarded(edge, fut).await;
                 }
             });
             Ok(())
@@ -468,6 +345,216 @@ pub fn run() {
         });
 }
 
+/// Handle one talk-key edge. Extracted from the hotkey consumer loop so the
+/// loop can catch a panic per edge (see `run_edge_guarded`).
+async fn handle_talk_edge(
+    hk_app: &tauri::AppHandle,
+    edge: crate::hotkey::TalkEdge,
+    last_tap_end: &mut Option<std::time::Instant>,
+) {
+    match edge {
+        crate::hotkey::TalkEdge::Pressed => {
+            let (mode, recording, transcribing) = {
+                let s: State<'_, Mutex<AppState>> = hk_app.state();
+                let guard = s.lock().unwrap();
+                (
+                    guard.settings.recording_mode.clone(),
+                    guard.recording,
+                    guard.transcribing,
+                )
+            };
+            if transcribing {
+                log::info!("hotkey ignored while transcription is in progress");
+                return;
+            }
+            match mode.as_str() {
+                "toggle" => {
+                    if recording {
+                        let st: State<'_, Mutex<AppState>> = hk_app.state();
+                        match crate::dictation::stop_transcribe(hk_app, st).await {
+                            Ok(msg) => log::info!("dictation: {msg}"),
+                            Err(e) => log::error!("dictation error: {e}"),
+                        }
+                    } else {
+                        start_hotkey_recording(hk_app);
+                    }
+                }
+                "double_tap" => {
+                    if recording {
+                        // Any press stops continuous recording.
+                        let st: State<'_, Mutex<AppState>> = hk_app.state();
+                        match crate::dictation::stop_transcribe(hk_app, st).await {
+                            Ok(msg) => {
+                                log::info!("dictation (double-tap stop): {msg}")
+                            }
+                            Err(e) => log::error!("dictation error: {e}"),
+                        }
+                        *last_tap_end = None;
+                    } else {
+                        let is_double = last_tap_end
+                            .map(|t| t.elapsed() < std::time::Duration::from_millis(500))
+                            .unwrap_or(false);
+                        if is_double {
+                            // Second tap within 500 ms → start continuous dictation.
+                            *last_tap_end = None;
+                            start_hotkey_recording(hk_app);
+                        }
+                        // else: first tap — wait for possible second tap (handled in Released).
+                    }
+                }
+                _ => {
+                    // "hold" (default): Pressed starts, Released stops.
+                    if !recording {
+                        start_hotkey_recording(hk_app);
+                    }
+                }
+            }
+        }
+        crate::hotkey::TalkEdge::Released => {
+            let (mode, recording, owned) = {
+                let s: State<'_, Mutex<AppState>> = hk_app.state();
+                let guard = s.lock().unwrap();
+                (
+                    guard.settings.recording_mode.clone(),
+                    guard.recording,
+                    guard.hotkey_owned,
+                )
+            };
+            match mode.as_str() {
+                "hold" => {
+                    if recording && owned {
+                        let st: State<'_, Mutex<AppState>> = hk_app.state();
+                        match crate::dictation::stop_transcribe(hk_app, st).await {
+                            Ok(msg) => log::info!("dictation: {msg}"),
+                            Err(e) => log::error!("dictation error: {e}"),
+                        }
+                    }
+                }
+                // Record when the key came back up so we can
+                // detect a second tap within 500 ms.
+                "double_tap" if !recording => {
+                    *last_tap_end = Some(std::time::Instant::now());
+                }
+                _ => {} // "toggle": nothing to do on release
+            }
+        }
+        crate::hotkey::TalkEdge::Cancel => {
+            let owned = {
+                let s: State<'_, Mutex<AppState>> = hk_app.state();
+                let guard = s.lock().unwrap();
+                guard.recording && guard.hotkey_owned
+            };
+            if owned {
+                let st: State<'_, Mutex<AppState>> = hk_app.state();
+                let mut guard = st.lock().unwrap();
+                match crate::dictation::cancel_recording(&mut guard) {
+                    Ok(()) => {
+                        drop(guard);
+                        let _ = hk_app.emit(crate::events::RECORDING, false);
+                        log::info!("dictation cancelled (other key pressed)");
+                    }
+                    Err(e) => log::error!("dictation cancel failed: {e:#}"),
+                }
+            }
+        }
+        crate::hotkey::TalkEdge::Escape => {
+            let recording = {
+                let s: State<'_, Mutex<AppState>> = hk_app.state();
+                let rec = s.lock().unwrap().recording;
+                rec
+            };
+            if recording {
+                let st: State<'_, Mutex<AppState>> = hk_app.state();
+                let mut guard = st.lock().unwrap();
+                match crate::dictation::cancel_recording(&mut guard) {
+                    Ok(()) => {
+                        drop(guard);
+                        let _ = hk_app.emit(crate::events::RECORDING, false);
+                        log::info!("dictation cancelled (Esc)");
+                    }
+                    Err(e) => log::error!("dictation cancel failed: {e:#}"),
+                }
+            }
+        }
+    }
+}
+
+/// Await one talk-key edge, turning a panic into a log line. The hotkey
+/// consumer task owns the single-key talk path; without this, one panic (for
+/// example a mid-character string slice on a non-ASCII transcript) would end
+/// the task and leave every talk key dead until restart.
+async fn run_edge_guarded<F>(edge: crate::hotkey::TalkEdge, fut: F) -> bool
+where
+    F: std::future::Future<Output = ()>,
+{
+    use futures_util::FutureExt as _;
+    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(()) => true,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            log::error!("hotkey edge {edge:?} panicked, loop continues: {msg}");
+            false
+        }
+    }
+}
+
 fn main() {
     run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_edge_guarded;
+    use crate::hotkey::TalkEdge;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// The edge guard keeps the loop alive after a panic and lets the next
+    /// edge run (mirrors the `while let Some(edge) = hk_rx.recv().await` loop).
+    #[test]
+    fn edge_guard_survives_panic_and_continues() {
+        let handled = Arc::new(AtomicUsize::new(0));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TalkEdge>();
+            for edge in [TalkEdge::Pressed, TalkEdge::Released, TalkEdge::Escape] {
+                tx.send(edge).unwrap();
+            }
+            drop(tx);
+            while let Some(edge) = rx.recv().await {
+                let handled = handled.clone();
+                let ok = run_edge_guarded(edge, async move {
+                    if matches!(edge, TalkEdge::Released) {
+                        panic!("simulated handler panic");
+                    }
+                    handled.fetch_add(1, Ordering::SeqCst);
+                })
+                .await;
+                if matches!(edge, TalkEdge::Released) {
+                    assert!(!ok, "a panicking edge must report failure");
+                } else {
+                    assert!(ok, "a healthy edge must report success");
+                }
+            }
+        });
+        assert_eq!(handled.load(Ordering::SeqCst), 2, "edges after panic still ran");
+    }
+
+    /// A `String` panic payload is logged too (not only `&'static str`).
+    #[test]
+    fn edge_guard_reports_string_payload() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio runtime");
+        let ok = rt.block_on(run_edge_guarded(TalkEdge::Pressed, async {
+            panic!("byte index 80 is not a char boundary");
+        }));
+        assert!(!ok);
+    }
 }

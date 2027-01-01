@@ -305,7 +305,12 @@ pub(crate) fn truncate(s: &str, n: usize) -> String {
     if s.len() <= n {
         return s.to_owned();
     }
-    format!("{}…", &s[..n])
+    // Never slice mid-character: non-ASCII transcripts are multi-byte UTF-8.
+    let mut end = n;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }
 
 pub(crate) fn is_online_audio(settings: &Settings) -> bool {
@@ -472,6 +477,53 @@ mod tests {
     fn truncate_clips_long_text() {
         let long = "x".repeat(200);
         assert_eq!(truncate(&long, 80), format!("{}…", &long[..80]));
+        assert_eq!(truncate(&long, 160), format!("{}…", &long[..160]));
+    }
+
+    /// The result must be the longest char-boundary prefix of `s` within `n`
+    /// bytes plus the ellipsis — never a slice through a multi-byte character.
+    fn assert_truncate_char_safe(s: &str, n: usize) {
+        let out = truncate(s, n);
+        if s.len() <= n {
+            assert_eq!(out, s);
+            return;
+        }
+        let body = out.strip_suffix('…').expect("truncated text ends with …");
+        assert!(s.starts_with(body), "prefix must come from the input");
+        assert!(body.len() <= n);
+        let next = s[body.len()..].chars().next().expect("input has more chars");
+        assert!(
+            body.len() + next.len_utf8() > n,
+            "should keep as many chars as fit in {n} bytes"
+        );
+    }
+
+    #[test]
+    fn truncate_handles_multibyte_text() {
+        // Cyrillic: 2 bytes per char, so every odd byte offset is mid-char.
+        let cyrillic = "Привет мир! Как дела? Всё хорошо, спасибо. ".repeat(6);
+        assert!(cyrillic.len() > 160);
+        assert_truncate_char_safe(&cyrillic, 80);
+        assert_truncate_char_safe(&cyrillic, 160);
+
+        // Japanese: 3 bytes per char.
+        let japanese = "こんにちは世界。今日はいい天気ですね。".repeat(6);
+        assert!(japanese.len() > 160);
+        assert_truncate_char_safe(&japanese, 80);
+        assert_truncate_char_safe(&japanese, 160);
+
+        // Emoji: 4 bytes per char (astral plane).
+        let emoji = "🎙️🗣️💬🔥✨".repeat(12);
+        assert!(emoji.len() > 160);
+        assert_truncate_char_safe(&emoji, 80);
+        assert_truncate_char_safe(&emoji, 160);
+
+        // Multi-byte char straddling the cut: byte 80 is inside "П" (79..81).
+        let mixed = format!("{}Привет", "a".repeat(79));
+        assert_eq!(truncate(&mixed, 80), format!("{}…", "a".repeat(79)));
+        // Boundary lands right after "П" (78..80): keep it.
+        let mixed = format!("{}Привет", "a".repeat(78));
+        assert_eq!(truncate(&mixed, 80), format!("{}П…", "a".repeat(78)));
     }
 
     #[test]
