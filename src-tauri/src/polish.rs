@@ -23,12 +23,22 @@ pub struct Secrets {
     pub audio_api_key: String,
     #[serde(default)]
     pub llm_api_key: String,
+    /// Canonical origin (`scheme://host:port`) the audio key was saved for.
+    /// Empty for keys saved before host binding existed (legacy).
+    #[serde(default)]
+    pub audio_api_host: String,
+    /// Canonical origin (`scheme://host:port`) the cleanup key was saved for.
+    /// Empty for legacy keys.
+    #[serde(default)]
+    pub llm_api_host: String,
 }
 
 /// Keyring service name used on all platforms.
 const KEYRING_SERVICE: &str = "DictFlow";
 pub const CRED_AUDIO: &str = "audio_api_key";
 pub const CRED_LLM: &str = "llm_api_key";
+pub const CRED_AUDIO_HOST: &str = "audio_api_host";
+pub const CRED_LLM_HOST: &str = "llm_api_host";
 
 pub fn secrets_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("secrets.json")
@@ -59,6 +69,13 @@ mod cred {
             .map_err(|e| anyhow::anyhow!("keyring write: {e}"))
     }
 
+    /// Remove a credential; a missing entry is fine.
+    pub fn clear(key: &str) {
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key) {
+            let _ = entry.delete_credential();
+        }
+    }
+
     #[cfg(test)]
     pub fn delete(key: &str) -> bool {
         keyring::Entry::new(KEYRING_SERVICE, key)
@@ -79,8 +96,24 @@ pub fn load_secrets(data_dir: &Path) -> Secrets {
         Secrets {
             audio_api_key: cred::read(CRED_AUDIO).unwrap_or_default(),
             llm_api_key: cred::read(CRED_LLM).unwrap_or_default(),
+            audio_api_host: cred::read(CRED_AUDIO_HOST).unwrap_or_default(),
+            llm_api_host: cred::read(CRED_LLM_HOST).unwrap_or_default(),
         }
     }
+}
+
+/// Store a key and the origin it is bound to. An empty origin clears the old
+/// binding (fail closed: the key becomes legacy / default-hosts only).
+#[cfg(not(target_os = "macos"))]
+fn write_cred(key_name: &str, host_name: &str, key: &str, host: &str) -> Result<()> {
+    cred::write(key_name, key.trim())?;
+    let host = host.trim();
+    if host.is_empty() {
+        cred::clear(host_name);
+    } else {
+        cred::write(host_name, host)?;
+    }
+    Ok(())
 }
 
 pub fn save_secrets(data_dir: &Path, secrets: &Secrets) -> Result<()> {
@@ -89,19 +122,31 @@ pub fn save_secrets(data_dir: &Path, secrets: &Secrets) -> Result<()> {
         let mut current = load_file_secrets(data_dir);
         if !secrets.audio_api_key.trim().is_empty() {
             current.audio_api_key = secrets.audio_api_key.trim().to_owned();
+            current.audio_api_host = secrets.audio_api_host.trim().to_owned();
         }
         if !secrets.llm_api_key.trim().is_empty() {
             current.llm_api_key = secrets.llm_api_key.trim().to_owned();
+            current.llm_api_host = secrets.llm_api_host.trim().to_owned();
         }
         return save_file_secrets(data_dir, &current);
     }
     #[cfg(not(target_os = "macos"))]
     {
         if !secrets.audio_api_key.trim().is_empty() {
-            cred::write(CRED_AUDIO, secrets.audio_api_key.trim())?;
+            write_cred(
+                CRED_AUDIO,
+                CRED_AUDIO_HOST,
+                &secrets.audio_api_key,
+                &secrets.audio_api_host,
+            )?;
         }
         if !secrets.llm_api_key.trim().is_empty() {
-            cred::write(CRED_LLM, secrets.llm_api_key.trim())?;
+            write_cred(
+                CRED_LLM,
+                CRED_LLM_HOST,
+                &secrets.llm_api_key,
+                &secrets.llm_api_host,
+            )?;
         }
         let _ = std::fs::remove_file(secrets_path(data_dir));
         Ok(())
@@ -199,6 +244,84 @@ pub fn default_base(backend: &str) -> &'static str {
 
 pub fn is_openrouter(backend: &str, base: &str) -> bool {
     backend == "openrouter" || base.to_ascii_lowercase().contains("openrouter.ai")
+}
+
+/// Loopback hosts that may use plain `http://` (local Ollama / LM Studio /
+/// llama-server / S1-mini).
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]" | "::1"
+    )
+}
+
+/// Canonical origin `scheme://host:port` with the host lowercased and the
+/// default port filled in. `None` for anything that is not an http(s) URL.
+pub fn origin_of(base: &str) -> Option<String> {
+    let url = reqwest::Url::parse(base.trim()).ok()?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
+/// Reject API base URLs that would send keys, audio, or transcripts in clear
+/// text: remote hosts must be `https://`; plain `http://` is only allowed for
+/// loopback. An empty value means "use the backend default" and is allowed.
+pub fn validate_api_base(label: &str, base: &str) -> Result<(), String> {
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("{label} is not a valid URL: {e}"))?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("{label} must start with https://"));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(format!("{label} is missing a host"));
+    };
+    if scheme == "http" && !is_loopback_host(host) {
+        return Err(format!(
+            "{label} must use https:// for remote hosts; plain http:// is only allowed for 127.0.0.1, localhost or [::1]"
+        ));
+    }
+    Ok(())
+}
+
+/// Built-in provider origins a legacy stored key (no recorded host) may be
+/// sent to.
+const DEFAULT_KEY_HOSTS: &[&str] = &[
+    "https://api.anthropic.com:443",
+    "https://api.openai.com:443",
+    "https://api.groq.com:443",
+    "https://openrouter.ai:443",
+];
+
+pub fn is_default_key_host(base: &str) -> bool {
+    origin_of(base).is_some_and(|origin| DEFAULT_KEY_HOSTS.contains(&origin.as_str()))
+}
+
+/// Whether a stored key may be attached to a request to `base`.
+///
+/// `binding` is the origin recorded when the key was saved. A bound key is
+/// only sent back to that exact origin (scheme + host + port), so re-pointing
+/// the base URL at another host stops the key from being sent. A legacy key
+/// saved before host binding (empty binding) is only sent to the built-in
+/// provider hosts.
+pub fn key_allowed_for_base(binding: &str, base: &str) -> bool {
+    let Some(origin) = origin_of(base) else {
+        return false;
+    };
+    let binding = binding.trim();
+    if binding.is_empty() {
+        return is_default_key_host(base);
+    }
+    binding.eq_ignore_ascii_case(&origin)
 }
 
 /// Point an OpenRouter setup at the API root. A pasted `/chat/completions`
@@ -348,17 +471,56 @@ fn extract_anthropic_text(v: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn client(timeout_ms: u64) -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Follow a few redirects, but only when scheme, host, and port stay identical
+/// to the original request. reqwest strips `Authorization` and `Cookie` on
+/// cross-host redirects but not `x-api-key` (Anthropic), so a gateway that
+/// 302s to another host must never be followed. A same-origin `https → http`
+/// downgrade is refused by the scheme check.
+fn redirect_policy() -> reqwest::redirect::Policy {
+    const MAX_REDIRECTS: usize = 5;
+    reqwest::redirect::Policy::custom(|attempt| {
+        let Some(original) = attempt.previous().first() else {
+            return attempt.error("redirect refused: unknown origin");
+        };
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        if !same_origin(original, attempt.url()) {
+            return attempt.error("cross-host redirect refused");
+        }
+        attempt.follow()
+    })
+}
+
+fn client(timeout_ms: u64, base: &str) -> Result<reqwest::blocking::Client> {
+    if base.trim().is_empty() {
+        anyhow::bail!("API base URL is not configured");
+    }
+    // Defensive re-check for hand-edited settings.json: never send keys,
+    // audio, or transcripts over plain http to a remote host.
+    validate_api_base("API base URL", base).map_err(anyhow::Error::msg)?;
+    let mut builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(timeout_ms.max(1000)))
-        .build()
-        .context("http client")
+        .redirect(redirect_policy())
+        .use_rustls_tls();
+    if origin_of(base).is_some_and(|origin| origin.starts_with("https://")) {
+        builder = builder.https_only(true);
+    }
+    builder.build().context("http client")
 }
 
 pub struct PolishArgs<'a> {
     pub backend: &'a str,
     pub base_url: &'a str,
     pub api_key: &'a str,
+    /// Origin recorded with the stored key; see [`key_allowed_for_base`].
+    pub key_host: &'a str,
     pub model: &'a str,
     pub preset: &'a str,
     pub custom_prompt: &'a str,
@@ -378,6 +540,7 @@ pub fn polish(args: &PolishArgs<'_>) -> Result<Option<String>> {
         "anthropic" => polish_anthropic(
             args.base_url,
             args.api_key,
+            args.key_host,
             args.model,
             args.timeout_ms,
             args.temperature,
@@ -387,6 +550,7 @@ pub fn polish(args: &PolishArgs<'_>) -> Result<Option<String>> {
         _ => polish_openai(
             args.base_url,
             args.api_key,
+            args.key_host,
             args.model,
             args.timeout_ms,
             args.temperature,
@@ -452,6 +616,7 @@ fn openrouter_model_chain(configured: &str) -> Vec<String> {
 fn polish_openai(
     base: &str,
     key: &str,
+    key_host: &str,
     model: &str,
     timeout_ms: u64,
     temperature: f32,
@@ -472,6 +637,7 @@ fn polish_openai(
         match polish_openai_once(
             base,
             key,
+            key_host,
             candidate,
             timeout_ms,
             temperature,
@@ -504,6 +670,7 @@ fn polish_openai(
 fn polish_openai_once(
     base: &str,
     key: &str,
+    key_host: &str,
     model: &str,
     timeout_ms: u64,
     temperature: f32,
@@ -521,9 +688,13 @@ fn polish_openai_once(
     if openrouter {
         body["max_tokens"] = json!(1500);
     }
-    let mut req = client(attempt_timeout)?.post(&url).json(&body);
+    let mut req = client(attempt_timeout, base)?.post(&url).json(&body);
     if !key.trim().is_empty() {
-        req = req.bearer_auth(key.trim());
+        if key_allowed_for_base(key_host, base) {
+            req = req.bearer_auth(key.trim());
+        } else {
+            log::warn!("stored cleanup key not sent: base host does not match the saved key host");
+        }
     }
     if openrouter {
         req = req
@@ -547,7 +718,7 @@ pub fn polish_s1(
         anyhow::bail!("empty S1-mini input");
     }
     let url = join_url(base, "chat/completions");
-    let client = client(timeout_ms)?;
+    let client = client(timeout_ms, base)?;
     let control = s1_control_line(styling, structure, context);
     let mut outputs = Vec::with_capacity(chunks.len());
     for chunk in chunks {
@@ -584,9 +755,11 @@ pub fn polish_s1(
     Ok(outputs.join(" ").trim().to_owned())
 }
 
+#[allow(clippy::too_many_arguments)] // request fields straight from settings
 fn polish_anthropic(
     base: &str,
     key: &str,
+    key_host: &str,
     model: &str,
     timeout_ms: u64,
     temperature: f32,
@@ -594,11 +767,17 @@ fn polish_anthropic(
     user: &str,
 ) -> Result<String> {
     let url = join_url(base, "v1/messages");
-    let req = client(timeout_ms)?
+    let mut req = client(timeout_ms, base)?
         .post(&url)
-        .header("x-api-key", key.trim())
         .header("anthropic-version", "2023-06-01")
         .json(&anthropic_body(model, system, user, temperature));
+    if !key.trim().is_empty() {
+        if key_allowed_for_base(key_host, base) {
+            req = req.header("x-api-key", key.trim());
+        } else {
+            log::warn!("stored cleanup key not sent: base host does not match the saved key host");
+        }
+    }
     let v = read_json(req.send().context("anthropic")?, "anthropic")?;
     extract_anthropic_text(&v).context("empty anthropic content")
 }
@@ -606,6 +785,7 @@ fn polish_anthropic(
 pub fn transcribe_openai(
     base: &str,
     key: &str,
+    key_host: &str,
     model: &str,
     timeout_ms: u64,
     wav: &[u8],
@@ -617,9 +797,13 @@ pub fn transcribe_openai(
     let form = reqwest::blocking::multipart::Form::new()
         .text("model", model.to_owned())
         .part("file", part);
-    let mut req = client(timeout_ms)?.post(&url).multipart(form);
+    let mut req = client(timeout_ms, base)?.post(&url).multipart(form);
     if !key.trim().is_empty() {
-        req = req.bearer_auth(key.trim());
+        if key_allowed_for_base(key_host, base) {
+            req = req.bearer_auth(key.trim());
+        } else {
+            log::warn!("stored audio key not sent: base host does not match the saved key host");
+        }
     }
     let v: Value = req
         .send()
@@ -693,6 +877,7 @@ mod tests {
             backend: "openrouter",
             base_url: OPENROUTER_BASE,
             api_key: "",
+            key_host: "",
             model: "openai/gpt-4o-mini",
             preset: "clean",
             custom_prompt: "",
@@ -758,6 +943,7 @@ mod tests {
             backend: "openrouter",
             base_url: &format!("http://127.0.0.1:{port}/v1"),
             api_key: "test-key",
+            key_host: &format!("http://127.0.0.1:{port}"),
             model: "openai/gpt-4o-mini",
             preset: "clean",
             custom_prompt: "",
@@ -777,6 +963,266 @@ mod tests {
         assert!(headers.contains("x-title: dictflow"));
         assert!(request.contains(r#""model":"openai/gpt-4o-mini""#));
         assert!(request.contains(r#""max_tokens":1500"#));
+    }
+
+    #[test]
+    fn validates_api_base_scheme_and_loopback() {
+        assert!(validate_api_base("base", "https://api.groq.com/openai/v1").is_ok());
+        assert!(validate_api_base("base", "https://api.anthropic.com").is_ok());
+        assert!(validate_api_base("base", "http://127.0.0.1:11434/v1").is_ok());
+        assert!(validate_api_base("base", "http://localhost:1234/v1").is_ok());
+        assert!(validate_api_base("base", "http://[::1]:8080/v1").is_ok());
+        assert!(validate_api_base("base", "").is_ok());
+        assert!(validate_api_base("base", "  ").is_ok());
+        for bad in [
+            "http://api.groq.com/openai/v1",
+            "http://192.168.1.5:8000/v1",
+            "http://localhost.evil.example/v1",
+            "ftp://api.openai.com/v1",
+            "file:///etc/passwd",
+            "not a url",
+            "https://",
+        ] {
+            assert!(validate_api_base("base", bad).is_err(), "{bad} must be rejected");
+        }
+        let err = validate_api_base("Cleanup API base URL", "http://api.openai.com/v1").unwrap_err();
+        assert!(err.contains("Cleanup API base URL"));
+        assert!(err.contains("https://"));
+    }
+
+    #[test]
+    fn origin_normalizes_scheme_host_and_port() {
+        assert_eq!(
+            origin_of("HTTPS://API.Groq.com/openai/v1").as_deref(),
+            Some("https://api.groq.com:443")
+        );
+        assert_eq!(
+            origin_of("http://127.0.0.1:11434/v1").as_deref(),
+            Some("http://127.0.0.1:11434")
+        );
+        assert_eq!(origin_of("http://localhost/api").as_deref(), Some("http://localhost:80"));
+        assert_eq!(origin_of("https://api.openai.com:443/v1").as_deref(), Some("https://api.openai.com:443"));
+        assert_eq!(origin_of("ftp://example.com"), None);
+        assert_eq!(origin_of("not a url"), None);
+        assert_eq!(origin_of(""), None);
+    }
+
+    #[test]
+    fn binds_keys_to_origin() {
+        let groq = "https://api.groq.com/openai/v1";
+        // Bound key: same origin (any path) matches, other origins do not.
+        assert!(key_allowed_for_base("https://api.groq.com:443", groq));
+        assert!(key_allowed_for_base("https://api.groq.com:443", "https://api.groq.com"));
+        assert!(!key_allowed_for_base("https://api.groq.com:443", "https://evil.example/openai/v1"));
+        assert!(!key_allowed_for_base("https://api.groq.com:443", "http://api.groq.com/openai/v1"));
+        assert!(!key_allowed_for_base("https://api.groq.com:443", "https://api.groq.com:8443/v1"));
+        // A key entered for a custom gateway only goes back to that gateway.
+        assert!(key_allowed_for_base(
+            "https://gateway.example:443",
+            "https://gateway.example/v1"
+        ));
+        assert!(!key_allowed_for_base("https://gateway.example:443", groq));
+        // Legacy key (no recorded host): built-in provider hosts only.
+        assert!(key_allowed_for_base("", "https://api.openai.com/v1"));
+        assert!(key_allowed_for_base("", "https://api.anthropic.com"));
+        assert!(key_allowed_for_base("", groq));
+        assert!(key_allowed_for_base("", "https://openrouter.ai/api/v1"));
+        assert!(!key_allowed_for_base("", "https://evil.example/v1"));
+        assert!(!key_allowed_for_base("", "https://api.groq.com.evil.example/v1"));
+        assert!(!key_allowed_for_base("", "http://127.0.0.1:11434/v1"));
+        assert!(!key_allowed_for_base("", "not a url"));
+        // Loopback key bound to one local port is not sent to another port.
+        assert!(key_allowed_for_base("http://127.0.0.1:11434", "http://127.0.0.1:11434/v1"));
+        assert!(!key_allowed_for_base("http://127.0.0.1:11434", "http://127.0.0.1:9999/v1"));
+    }
+
+    #[test]
+    fn origin_comparison_is_scheme_host_port_only() {
+        let parse = |u: &str| reqwest::Url::parse(u).unwrap();
+        assert!(same_origin(&parse("https://a.example/v1"), &parse("https://A.EXAMPLE:443/v2")));
+        assert!(!same_origin(&parse("https://a.example/v1"), &parse("http://a.example/v1")));
+        assert!(!same_origin(&parse("https://a.example/v1"), &parse("https://b.example/v1")));
+        assert!(!same_origin(&parse("https://a.example/v1"), &parse("https://a.example:444/v1")));
+    }
+
+    #[test]
+    fn client_rejects_plain_http_remote_base_and_missing_base() {
+        let err = client(1000, "http://api.openai.com/v1").unwrap_err();
+        assert!(format!("{err:#}").contains("https://"));
+        assert!(client(1000, "").is_err());
+        assert!(client(1000, "http://127.0.0.1:9/v1").is_ok());
+        assert!(client(1000, "https://api.openai.com/v1").is_ok());
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read as _;
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let body_start;
+        loop {
+            let n = stream.read(&mut buffer).unwrap();
+            request.extend_from_slice(&buffer[..n]);
+            if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                body_start = pos + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&request[..body_start]).to_ascii_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        while request.len() < body_start + content_length {
+            let n = stream.read(&mut buffer).unwrap();
+            request.extend_from_slice(&buffer[..n]);
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    #[test]
+    fn cross_origin_redirect_is_refused_and_key_never_leaves() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        // Target "other host" — same loopback address on a different port is a
+        // different origin; it must never receive the key or the request.
+        let target = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        target.set_nonblocking(true).unwrap();
+        let target_port = target.local_addr().unwrap().port();
+
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = origin.accept().unwrap();
+            let request = read_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{target_port}/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            request
+        });
+
+        let base = format!("http://127.0.0.1:{origin_port}");
+        let err = polish(&PolishArgs {
+            backend: "anthropic",
+            base_url: &base,
+            api_key: "sk-ant-secret",
+            key_host: &base,
+            model: "claude-test",
+            preset: "clean",
+            custom_prompt: "",
+            temperature: 0.0,
+            timeout_ms: 2_000,
+            text: "hello",
+        })
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("cross-host redirect refused"), "{msg}");
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /v1/messages "));
+        assert!(request.to_ascii_lowercase().contains("x-api-key: sk-ant-secret"));
+        // Nothing reached the redirect target.
+        assert!(target.accept().is_err(), "redirect target must not be contacted");
+    }
+
+    #[test]
+    fn same_origin_redirect_is_followed() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let _ = read_request(&mut first);
+            write!(
+                first,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: /v2/chat/completions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            drop(first);
+            let (mut second, _) = listener.accept().unwrap();
+            let request = read_request(&mut second);
+            let body = r#"{"choices":[{"message":{"content":"Redirected."}}]}"#;
+            write!(
+                second,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+            request
+        });
+
+        let base = format!("http://127.0.0.1:{port}/v1");
+        let output = polish(&PolishArgs {
+            backend: "openai_compat",
+            base_url: &base,
+            api_key: "sk-local",
+            key_host: &format!("http://127.0.0.1:{port}"),
+            model: "gpt-test",
+            preset: "clean",
+            custom_prompt: "",
+            temperature: 0.0,
+            timeout_ms: 2_000,
+            text: "hello",
+        })
+        .unwrap()
+        .unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(output, "Redirected.");
+        assert!(request.starts_with("POST /v2/chat/completions "));
+        assert!(request.to_ascii_lowercase().contains("authorization: bearer sk-local"));
+    }
+
+    #[test]
+    fn stored_key_is_not_sent_when_host_binding_does_not_match() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            tx.send(request).unwrap();
+            let body = r#"{"content":[{"type":"text","text":"Ok."}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        // Legacy key with no recorded host: never sent to an arbitrary host,
+        // loopback included.
+        let output = polish(&PolishArgs {
+            backend: "anthropic",
+            base_url: &base,
+            api_key: "sk-ant-legacy",
+            key_host: "",
+            model: "claude-test",
+            preset: "clean",
+            custom_prompt: "",
+            temperature: 0.0,
+            timeout_ms: 2_000,
+            text: "hello",
+        })
+        .unwrap()
+        .unwrap();
+        server.join().unwrap();
+        let request = rx.recv().unwrap().to_ascii_lowercase();
+        assert_eq!(output, "Ok.");
+        assert!(!request.contains("x-api-key"), "{request}");
     }
 
     #[test]
@@ -912,6 +1358,7 @@ mod tests {
             backend: "off",
             base_url: "",
             api_key: "",
+            key_host: "",
             model: "",
             preset: "clean",
             custom_prompt: "",

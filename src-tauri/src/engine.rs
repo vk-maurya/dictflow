@@ -201,10 +201,12 @@ pub(crate) struct PolishCfg {
     pub audio_api_base: String,
     pub audio_api_model: String,
     pub audio_api_key: String,
+    pub audio_api_key_host: String,
     pub llm_backend: String,
     pub llm_api_base: String,
     pub llm_api_model: String,
     pub llm_api_key: String,
+    pub llm_api_key_host: String,
     pub llm_temperature: f32,
     pub llm_timeout_ms: u64,
     pub llm_preset: String,
@@ -228,10 +230,12 @@ pub(crate) fn polish_cfg(settings: &Settings, data_dir: &Path) -> PolishCfg {
         audio_api_base: audio_base,
         audio_api_model: settings.audio_api_model.clone(),
         audio_api_key: secrets.audio_api_key,
+        audio_api_key_host: secrets.audio_api_host,
         llm_backend: settings.llm_backend.clone(),
         llm_api_base: llm_base,
         llm_api_model: settings.llm_api_model.clone(),
         llm_api_key: secrets.llm_api_key,
+        llm_api_key_host: secrets.llm_api_host,
         llm_temperature: settings.llm_temperature,
         llm_timeout_ms: settings.llm_timeout_ms,
         llm_preset: settings.llm_preset.clone(),
@@ -385,6 +389,7 @@ pub(crate) struct SttSettings {
     pub audio_api_base: String,
     pub audio_api_model: String,
     pub audio_api_key: String,
+    pub audio_api_key_host: String,
     pub timeout_ms: u64,
 }
 
@@ -399,6 +404,7 @@ impl SttSettings {
             audio_api_base: input.polish.audio_api_base.clone(),
             audio_api_model: input.polish.audio_api_model.clone(),
             audio_api_key: input.polish.audio_api_key.clone(),
+            audio_api_key_host: input.polish.audio_api_key_host.clone(),
             timeout_ms: input.polish.llm_timeout_ms,
         }
     }
@@ -414,6 +420,7 @@ impl SttSettings {
             audio_api_base: cfg.audio_api_base,
             audio_api_model: cfg.audio_api_model,
             audio_api_key: cfg.audio_api_key,
+            audio_api_key_host: cfg.audio_api_key_host,
             timeout_ms: cfg.llm_timeout_ms,
         }
     }
@@ -444,6 +451,7 @@ pub(crate) fn transcribe_samples(
         return polish::transcribe_openai(
             &stt.audio_api_base,
             &stt.audio_api_key,
+            &stt.audio_api_key_host,
             &stt.audio_api_model,
             stt.timeout_ms.max(15_000),
             &wav,
@@ -700,6 +708,7 @@ pub(crate) fn postprocess(
             backend: &input.polish.llm_backend,
             base_url: &input.polish.llm_api_base,
             api_key: &input.polish.llm_api_key,
+            key_host: &input.polish.llm_api_key_host,
             model: &input.polish.llm_api_model,
             preset,
             custom_prompt: &input.polish.llm_custom_prompt,
