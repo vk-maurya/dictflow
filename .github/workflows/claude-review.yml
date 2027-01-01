@@ -65,6 +65,11 @@ jobs:
             exit 1
           fi
           mkdir -p "$CLAUDE_CONFIG_DIR"
+          # Snapshot the bot comment ids that already exist before this run, so
+          # the gate can only accept a verdict comment posted by THIS run.
+          gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .id' \
+            | tr -d '\r' | sort -n > "$RUNNER_TEMP/claude-review-existing-comments.txt"
           cat > "$RUNNER_TEMP/claude-review-prompt.txt" <<'CLAUDE_PROMPT'
           You are "Claude Reviewer", an automated senior code reviewer for this repository.
 
@@ -154,11 +159,15 @@ jobs:
 
           RULES FOR THE VERDICT LINE
           - Use `VERDICT: CHANGES REQUIRED` if there is at least one MUST-HAVE or SHOULD-HAVE finding; otherwise use `VERDICT: READY TO MERGE`.
-          - The `VERDICT:` line must be the final line of the comment with nothing after it, and there must be exactly one `VERDICT:` line in the comment.
+          - The `VERDICT:` line must be the final non-empty line of the comment, written exactly as `VERDICT: READY TO MERGE` or `VERDICT: CHANGES REQUIRED`, with nothing after it (no trailing notes, links, or HTML comments), and there must be exactly one `VERDICT:` line in the comment. The merge gate reads only this final line.
           - If your verdict is READY TO MERGE, never write the phrase `CHANGES REQUIRED` anywhere in the comment.
+          - Always post a NEW comment for this review; do not edit or rely on an earlier review comment. Only comments posted by the workflow's own bot identity during this run are accepted by the gate.
           - Continue until you have posted the comment and the formal review, then reply with a one-line summary of what you posted and the verdict.
           CLAUDE_PROMPT
-          claude -p "$(cat "$RUNNER_TEMP/claude-review-prompt.txt")" \
+          # --safe-mode ignores CLAUDE.md, project/user settings, plugins, hooks and
+          # MCP servers, so a PR cannot inject instructions through a committed
+          # CLAUDE.md or .claude/ config in the checked-out head.
+          claude --safe-mode -p "$(cat "$RUNNER_TEMP/claude-review-prompt.txt")" \
             --allowedTools "Read(./**)" "Bash(gh pr diff:*)" "Bash(gh pr comment:*)" "Bash(gh pr review:*)" "Bash(gh pr view:*)" \
             --output-format text \
             --max-turns 40
@@ -170,14 +179,43 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
-          VERDICT_COMMENT=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
-            --jq '[.[] | select(.body | test("VERDICT:"))] | last | .body // empty')
+          set -euo pipefail
+          SNAPSHOT="$RUNNER_TEMP/claude-review-existing-comments.txt"
+          if [ ! -f "$SNAPSHOT" ]; then
+            echo "::error::Claude review step did not run; cannot verify a verdict comment"
+            exit 1
+          fi
+          # Only comments authored by this workflow's GITHUB_TOKEN identity
+          # (github-actions[bot]) and posted during this run count. Comments from
+          # other users and stale verdicts from earlier runs are ignored, and all
+          # comment pages are read. The verdict is the comment's final non-empty
+          # line, matched exactly.
+          VERDICT_COMMENT=""
+          VERDICT_LINE=""
+          NEW_COMMENTS=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") | "\(.id) \(.body | @base64)"')
+          while read -r id encoded; do
+            id="${id%$'\r'}"
+            encoded="${encoded%$'\r'}"
+            [ -n "${id:-}" ] || continue
+            if grep -qx "$id" "$SNAPSHOT"; then
+              continue
+            fi
+            body=$(printf '%s' "$encoded" | base64 --decode)
+            last_line=$(printf '%s\n' "$body" | tr -d '\r' | sed -E 's/[[:space:]]+$//' | awk 'NF { line = $0 } END { print line }')
+            case "$last_line" in
+              "VERDICT: READY TO MERGE"|"VERDICT: CHANGES REQUIRED")
+                VERDICT_COMMENT="$body"
+                VERDICT_LINE="$last_line"
+                ;;
+            esac
+          done <<< "$NEW_COMMENTS"
           if [ -z "$VERDICT_COMMENT" ]; then
             echo "::error::Claude review did not post a verdict comment"
             exit 1
           fi
           echo "$VERDICT_COMMENT" | tail -5
-          if echo "$VERDICT_COMMENT" | grep -q "CHANGES REQUIRED"; then
+          if [ "$VERDICT_LINE" = "VERDICT: CHANGES REQUIRED" ]; then
             echo "::error::Claude review found blocking issues (MUST-HAVE or SHOULD-HAVE)"
             exit 1
           fi
