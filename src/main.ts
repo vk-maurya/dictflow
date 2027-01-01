@@ -335,9 +335,6 @@ const ICO: Record<string, string> = {
   play: `<path d="m8 5 11 7-11 7V5z"/>`,
   pause: `<path d="M8 5h3v14H8zM13 5h3v14h-3z"/>`,
   file: `<path d="M7 3h8l5 5v13H7z"/><path d="M15 3v5h5"/>`,
-  warn: `<path d="M12 3 22 20H2z"/><path d="M12 9v5M12 17h.01"/>`,
-  download: `<path d="M12 4v12m-5-5 5 5 5-5M5 20h14"/>`,
-  x: `<path d="M6 6l12 12M18 6 6 18"/>`,
 };
 
 function ico(name: string): string {
