@@ -1061,8 +1061,8 @@ function viewDictate(): string {
       • Copy last <code>${esc(settings?.copy_last_key ?? "Shift+Alt+X")}</code>
       • Refine selection <code>${esc(refineKeyLabel(settings?.refine_selection_key))}</code></p>
       <div class="level-meter" id="level-meter" ${status?.recording ? "" : "hidden"}><div id="level-fill" style="width:${Math.round(Math.min(livePeak, 1) * 100)}%"></div></div>
-      ${status?.recording ? `<div class="row" style="justify-content:center;margin-top:12px"><button class="danger-ghost small" id="cancel-rec">Cancel (Esc)</button></div>` : ""}
-      <div class="row" style="justify-content:center;margin-top:12px">
+      ${status?.recording ? `<div class="row centered"><button class="danger-ghost small" id="cancel-rec">Cancel (Esc)</button></div>` : ""}
+      <div class="row centered">
         <button class="ghost small" id="file-btn">${ico("file")} Transcribe audio file (WAV)</button>
       </div>
     </div>
@@ -1101,14 +1101,14 @@ function viewModels(): string {
       return `<div class="model-card${inUse ? " active" : ""}">
         <div class="model-top">
           <div><div class="model-name">${esc(m.name)}</div>
-          <div class="muted" style="font-size:12px">${esc(m.languages)} • ${esc(m.size_label)}</div></div>
+          <div class="muted tiny">${esc(m.languages)} • ${esc(m.size_label)}</div></div>
           <span class="badge ${m.engine}">${m.engine === "parakeet" ? "Parakeet" : "Whisper"}</span>
         </div>
         <div class="essence">${esc(m.essence)}</div>
         ${meter("Speed", m.speed)}${meter("Accuracy", m.accuracy)}
         ${progress}
         <div class="row">${action}
-          ${m.downloaded ? `<span class="muted" style="font-size:12px">on disk</span><button class="icon-btn" data-del-model="${m.id}" title="Delete model files">${ico("trash")}</button>` : ""}
+          ${m.downloaded ? `<span class="muted tiny">on disk</span><button class="icon-btn" data-del-model="${m.id}" title="Delete model files">${ico("trash")}</button>` : ""}
         </div>
       </div>`;
     })
@@ -1164,13 +1164,13 @@ function viewModels(): string {
           <div class="model-card${s1?.active ? " active" : ""}">
             <div class="model-top">
               <div><div class="model-name">${esc(s1?.name ?? "S1-mini by Superwhisper")}</div>
-              <div class="muted" style="font-size:12px">${esc(s1?.languages ?? "English-only")} • ${esc(s1?.size_label ?? "462 MB model + local runtime")}</div></div>
+              <div class="muted tiny">${esc(s1?.languages ?? "English-only")} • ${esc(s1?.size_label ?? "462 MB model + local runtime")}</div></div>
               <span class="badge s1">Text cleanup</span>
             </div>
             <div class="essence">Removes fillers and false starts, then fixes spelling, capitalization, punctuation, numbers, dates, and email formatting.</div>
             ${s1Progress ? `<div class="progress"><div id="dlbar-s1-mini" style="width:${s1Progress.pct ?? 0}%"></div></div><div class="dl-file" id="dlfile-s1-mini">${esc(s1Progress.file)}${s1Progress.pct != null ? ` — ${s1Progress.pct}%` : ""}</div>` : ""}
             <div class="row">
-              ${s1?.downloading ? `<button class="ghost small" data-cancel-dl="s1-mini">Cancel</button>` : !s1Ready ? `<button class="small" id="s1-install">Install model and runtime</button>` : `<span class="muted" style="font-size:12px">Ready on this device</span><button class="ghost small" id="s1-remove">Remove</button>`}
+              ${s1?.downloading ? `<button class="ghost small" data-cancel-dl="s1-mini">Cancel</button>` : !s1Ready ? `<button class="small" id="s1-install">Install model and runtime</button>` : `<span class="muted tiny">Ready on this device</span><button class="ghost small" id="s1-remove">Remove</button>`}
             </div>
           </div>
           <div class="provider-grid">
@@ -1315,7 +1315,7 @@ function viewSetup(): string {
       ${permRow("microphone", "Microphone", "Capture your voice for dictation.", !!perms?.microphone)}
       ${permRow("accessibility", "Accessibility", "Fn talk key + paste Cmd+V. Look for DictFlow in the app list.", !!perms?.accessibility)}
       ${isMac ? permRow("input_monitoring", "Input Monitoring", "Stops the Globe key from opening the emoji panel while DictFlow is open.", !!perms?.input_monitoring) : ""}
-      ${perms?.talk_key_live ? `<p style="color:var(--green);margin:8px 0 0">Talk key is live — hold Fn to dictate.</p>` : perms?.accessibility ? `<p class="muted" style="margin:8px 0 0">Accessibility granted — attaching the talk key…</p>` : ""}
+      ${perms?.talk_key_live ? `<p class="talk-live">Talk key is live — hold Fn to dictate.</p>` : perms?.accessibility ? `<p class="talk-live muted">Accessibility granted — attaching the talk key…</p>` : ""}
     </div>` : "";
   return `
     <h1>Setup</h1>
@@ -1325,7 +1325,7 @@ function viewSetup(): string {
       ${micPermNote}
       <p class="muted">DictFlow captures from: <b>${esc(status?.audio_device ?? "none found")}</b>
       ${settings?.audio_device ? ` (preferred: ${esc(settings.audio_device)})` : isMac ? " (system default)" : " (Windows default)"}.</p>
-      <div class="row" style="margin-bottom:12px">
+      <div class="row spaced">
         <button class="ghost small" id="mic-use-default">${isMac ? "Use system default" : "Use Windows default"}</button>
         <button class="small" id="mic-refresh">Refresh devices</button>
         <button class="small" id="mic-open-settings">Open microphone settings</button>
@@ -1417,8 +1417,8 @@ function viewDictionary(): string {
     </div>
     <div class="card"><h3>Add ${dictTab === "snippet" ? "snippet" : "vocab"}</h3>
       <div class="add-form">
-        <label class="field">You say<input type="text" id="dict-trigger" placeholder="${dictTab === "snippet" ? "sign off" : "my email"}" style="min-width:180px"></label>
-        <label class="field">Inserted<input type="text" id="dict-repl" placeholder="${dictTab === "snippet" ? "Best regards, …" : "you@example.com"}" style="min-width:180px"></label>
+        <label class="field narrow">You say<input type="text" id="dict-trigger" placeholder="${dictTab === "snippet" ? "sign off" : "my email"}"</label>
+        <label class="field narrow">Inserted<input type="text" id="dict-repl" placeholder="${dictTab === "snippet" ? "Best regards, …" : "you@example.com"}"</label>
         <label class="check"><input type="checkbox" id="dict-ww" checked> Whole word</label>
         <button id="dict-add">Add</button>
       </div>
@@ -1750,7 +1750,7 @@ function viewOnboard(): string {
         ${permRow("microphone", "Microphone", "Required to capture your voice.", !!perms?.microphone)}
         ${permRow("accessibility", "Accessibility", "Required for Fn and paste. DictFlow must appear in the Accessibility app list.", !!perms?.accessibility)}
         ${isMac ? permRow("input_monitoring", "Input Monitoring", "Required for Fn / Globe so macOS does not open the emoji panel.", !!perms?.input_monitoring) : ""}
-        ${perms?.talk_key_live ? `<p style="color:var(--green);margin:8px 0 0">Talk key is live. Continue when you are ready.</p>` : perms?.accessibility ? `<p class="muted" style="margin:8px 0 0">Accessibility granted — attaching the talk key…</p>` : ""}
+        ${perms?.talk_key_live ? `<p class="talk-live">Talk key is live. Continue when you are ready.</p>` : perms?.accessibility ? `<p class="talk-live muted">Accessibility granted — attaching the talk key…</p>` : ""}
       </div>`;
   } else if (onboardStep === "mictest") {
     const micHint = isMac
@@ -1759,7 +1759,7 @@ function viewOnboard(): string {
     body = `<h1>Microphone</h1>
       <p class="page-sub">${micHint}</p>
       <div class="card">
-        <div class="row" style="margin-bottom:12px">
+        <div class="row spaced">
           <button class="small" id="mic-refresh">Refresh devices</button>
           <button class="small" id="mic-open-settings">Open microphone settings</button>
           <button class="small" id="mic-test" ${micTesting ? "disabled" : ""}>${micTesting ? "Testing… speak now" : "Test microphone (1.5s)"}</button>

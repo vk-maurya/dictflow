@@ -479,6 +479,12 @@ label.check { display: flex; gap: 9px; align-items: center; cursor: pointer; }
 .set-row:last-child { border-bottom: 0; }
 .set-row .desc { font-size: 12.5px; color: var(--muted); margin-top: 3px; max-width: 430px; }
 .warn-card { background: #fff8e8; }
+.tiny { font-size: 12px; }
+.talk-live { color: var(--green); margin: 8px 0 0; }
+.talk-live.muted { color: var(--muted); }
+.row.centered { justify-content: center; margin-top: 12px; }
+.row.spaced { margin-bottom: 12px; }
+.field.narrow { min-width: 180px; }
 
 /* ---------- Toasts ---------- */
 #toasts { position: fixed; bottom: 22px; right: 22px; display: flex; flex-direction: column; gap: 8px; z-index: 50; }
