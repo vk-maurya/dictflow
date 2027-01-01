@@ -162,6 +162,16 @@ where
     out
 }
 
+/// cpal error callback shared by every sample-format arm: log and flag the take.
+fn stream_error_callback(
+    flag: Arc<AtomicBool>,
+) -> impl FnMut(cpal::StreamError) + Send + 'static {
+    move |err| {
+        log::warn!("audio stream error: {err}");
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
 fn run_capture(
     ready_tx: mpsc::Sender<Result<u32, String>>,
     samples: Arc<Mutex<Vec<f32>>>,
@@ -186,42 +196,30 @@ fn run_capture(
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => {
                 let config: cpal::StreamConfig = supported.clone().into();
-                let flag = stream_error.clone();
                 device.build_input_stream(
                     &config,
                     move |data: &[f32], _| {
                         let mut lock = writer.lock().unwrap();
                         append_mono(&mut lock, data, channels, |s| *s);
                     },
-                    {
-                        let flag = flag.clone();
-                        move |err| {
-                            log::warn!("audio stream error: {err}");
-                            flag.store(true, Ordering::SeqCst);
-                        }
-                    },
+                    stream_error_callback(stream_error.clone()),
                     None,
                 )?
             }
             cpal::SampleFormat::I16 => {
                 let config: cpal::StreamConfig = supported.clone().into();
-                let flag = stream_error.clone();
                 device.build_input_stream(
                     &config,
                     move |data: &[i16], _| {
                         let mut lock = writer.lock().unwrap();
                         append_mono(&mut lock, data, channels, |s| *s as f32 / i16::MAX as f32);
                     },
-                    move |err| {
-                        log::warn!("audio stream error: {err}");
-                        flag.store(true, Ordering::SeqCst);
-                    },
+                    stream_error_callback(stream_error.clone()),
                     None,
                 )?
             }
             cpal::SampleFormat::U16 => {
                 let config: cpal::StreamConfig = supported.clone().into();
-                let flag = stream_error.clone();
                 device.build_input_stream(
                     &config,
                     move |data: &[u16], _| {
@@ -230,10 +228,7 @@ fn run_capture(
                             (*s as f32 / u16::MAX as f32) * 2.0 - 1.0
                         });
                     },
-                    move |err| {
-                        log::warn!("audio stream error: {err}");
-                        flag.store(true, Ordering::SeqCst);
-                    },
+                    stream_error_callback(stream_error.clone()),
                     None,
                 )?
             }
