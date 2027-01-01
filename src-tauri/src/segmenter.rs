@@ -560,19 +560,19 @@ pub fn plan_cuts(samples: &[f32], rate: u32, cfg: SegmentCfg) -> Vec<Cut> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const R16: u32 = 16_000;
 
-    fn tone(secs: f64, rate: u32, amp: f32) -> Vec<f32> {
+    pub(crate) fn tone(secs: f64, rate: u32, amp: f32) -> Vec<f32> {
         let n = (secs * rate as f64) as usize;
         (0..n)
             .map(|i| amp * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / rate as f32).sin())
             .collect()
     }
 
-    fn quiet(secs: f64, rate: u32) -> Vec<f32> {
+    pub(crate) fn quiet(secs: f64, rate: u32) -> Vec<f32> {
         vec![0.0; (secs * rate as f64) as usize]
     }
 
