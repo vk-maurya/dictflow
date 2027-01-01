@@ -18,6 +18,7 @@ use crate::audio::{
 use crate::devices;
 use crate::dictation::{last_text, spawn_record_ticker};
 use crate::engine::{polish_cfg, resolve_binary};
+use crate::fsutil::file_matches;
 use crate::hotkey::{
     apply_hotkey_registration, apply_utility_shortcuts, hotkey_vks, set_fn_mode,
     validate_refine_key, validate_utility_key,
@@ -230,29 +231,6 @@ async fn download_verified(
     }
     std::fs::rename(&part, dest).map_err(|e| format!("install {file}: {e}"))?;
     Ok(received)
-}
-
-fn file_matches(path: &Path, expected_bytes: u64, expected_sha256: &str) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() != expected_bytes {
-        return false;
-    }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    use std::io::Read as _;
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => hash.update(&buffer[..n]),
-            Err(_) => return false,
-        }
-    }
-    format!("{:x}", hash.finalize()) == expected_sha256
 }
 
 fn extract_runtime(archive: &Path, data_dir: &Path) -> Result<(), String> {
@@ -1327,30 +1305,4 @@ pub(crate) fn delete_model(
         s.save_settings();
     }
     Ok(format!("deleted {}", entry.name))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn verifies_size_and_sha256_together() {
-        let path = std::env::temp_dir().join(format!(
-            "dictflow-hash-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, b"abc").unwrap();
-        assert!(file_matches(
-            &path,
-            3,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        ));
-        assert!(!file_matches(&path, 4, ""));
-        assert!(!file_matches(&path, 3, "bad"));
-        let _ = std::fs::remove_file(path);
-    }
 }

@@ -22,6 +22,7 @@ mod email;
 mod engine;
 mod focus;
 mod format;
+mod fsutil;
 mod hotkey;
 mod hover;
 mod models;

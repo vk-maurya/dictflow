@@ -282,27 +282,7 @@ pub const SILERO_MODEL_SHA256: &str =
 
 /// True when `path` is exactly the bundled Silero model.
 pub fn verify_silero_model(path: &Path) -> bool {
-    use sha2::{Digest, Sha256};
-    use std::io::Read as _;
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if meta.len() != SILERO_MODEL_BYTES {
-        return false;
-    }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut hash = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hash.update(&buf[..n]),
-            Err(_) => return false,
-        }
-    }
-    format!("{:x}", hash.finalize()) == SILERO_MODEL_SHA256
+    crate::fsutil::file_matches(path, SILERO_MODEL_BYTES, SILERO_MODEL_SHA256)
 }
 
 impl SileroPauseSource {

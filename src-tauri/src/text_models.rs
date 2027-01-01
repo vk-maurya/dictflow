@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+
+use crate::fsutil::file_matches;
 
 pub const S1_ID: &str = "s1-mini";
 pub const S1_NAME: &str = "S1-mini by Superwhisper";
@@ -136,24 +137,7 @@ pub fn valid_model_size(data_dir: &Path) -> bool {
 }
 
 pub fn valid_model_checksum(data_dir: &Path) -> bool {
-    let path = model_path(data_dir);
-    if !valid_model_size(data_dir) {
-        return false;
-    }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    use std::io::Read as _;
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => hash.update(&buffer[..n]),
-            Err(_) => return false,
-        }
-    }
-    format!("{:x}", hash.finalize()) == S1_SHA256
+    file_matches(&model_path(data_dir), S1_BYTES, S1_SHA256)
 }
 
 #[cfg(test)]
