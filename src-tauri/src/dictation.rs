@@ -18,7 +18,7 @@ use crate::paste::{paste_target_for, paste_text, remember_paste_target};
 use crate::segment_jobs::{next_take_id, SegmentSession};
 use crate::segmenter::{find_vad_model, make_source};
 use crate::session;
-use crate::settings::{active_speech_id, truncate, NewHistory};
+use crate::settings::{active_speech_id, NewHistory};
 use crate::state::AppState;
 use crate::text;
 
@@ -416,19 +416,16 @@ pub(crate) async fn stop_transcribe(
     let _ = app.emit("dictflow://history-updated", ());
     let _ = app.emit("dictflow://committed", committed(text.clone()));
 
+    // The return value is logged and crosses IPC, so it must stay content-free:
+    // the transcript itself already reached history (and the committed event).
+    let chars = text.chars().count();
     if !auto_paste {
-        return Ok(format!(
-            "transcribed (auto-paste off): {}",
-            truncate(&text, 160)
-        ));
+        return Ok(format!("transcribed (auto-paste off): {chars} chars"));
     }
     // Pasting must not kill the transcription if the foreground app rejects keys.
     match paste_text(app, &text, paste_target_for(app, saved_target)) {
-        Ok(()) => Ok(format!("pasted: {}", truncate(&text, 80))),
-        Err(e) => Ok(format!(
-            "transcribed (paste failed: {e}): {}",
-            truncate(&text, 160)
-        )),
+        Ok(()) => Ok(format!("pasted: {chars} chars")),
+        Err(e) => Ok(format!("transcribed (paste failed: {e}): {chars} chars")),
     }
 }
 

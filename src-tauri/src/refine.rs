@@ -233,10 +233,7 @@ fn blocking_refine(app: tauri::AppHandle) -> Result<(), Notice> {
     log::info!("refine: capture = {:?}", match &captured {
         Capture::NoSelection => "no selection".to_owned(),
         Capture::TooLong { limit } => format!("too long (> {limit})"),
-        Capture::Text(t) => {
-            let head: String = t.chars().take(60).collect();
-            format!("{} chars: {head:?}", t.chars().count())
-        }
+        Capture::Text(t) => format!("{} chars", t.chars().count()),
     });
     let text = match captured {
         Capture::NoSelection => {

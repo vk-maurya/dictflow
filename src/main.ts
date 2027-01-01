@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import logoUrl from "../assets/logo-512.png";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { attachConsole, error as logError } from "@tauri-apps/plugin-log";
+import { error as logError } from "@tauri-apps/plugin-log";
 import { enable as autostartEnable, disable as autostartDisable, isEnabled as autostartIsEnabled } from "@tauri-apps/plugin-autostart";
 import { mockEnabled, mockState } from "./mockPreview";
 
@@ -892,9 +892,12 @@ function paintStatusBits(): void {
 async function toggleRecord(): Promise<void> {
   const msg = await call<string>("toggle_recording");
   if (msg !== null) {
-    lastResult = msg;
+    // A finished dictation replies with a content-free status ("pasted: N chars")
+    // so no transcript text is logged; show the transcript from history instead.
+    const finished = msg.startsWith("pasted:") || msg.startsWith("transcribed");
     await refreshStatus();
     await refreshHistory();
+    lastResult = finished ? (history[0]?.text ?? msg) : msg;
     if (view === "dictate") renderView();
   }
 }
@@ -2404,7 +2407,9 @@ async function boot(): Promise<void> {
     render();
     return;
   }
-  attachConsole().catch(() => undefined);
+  // No attachConsole(): the Rust logger no longer forwards logs to the webview,
+  // and the console bridge only echoed them into the UI console. logError()
+  // above still sends frontend errors to the plugin-log backend.
   document.addEventListener("contextmenu", (e) => {
     const t = e.target as HTMLElement | null;
     if (t && t.closest("input, textarea, [contenteditable]")) return;

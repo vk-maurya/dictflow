@@ -74,7 +74,9 @@ pub fn run() {
                     tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
                         file_name: Some("dictflow".into()),
                     }),
-                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Webview),
+                    // No Webview target: forwarding logs into the webview let
+                    // anything logged end up in the WebView console. Keep logs
+                    // on stdout + the log file only.
                 ])
                 .build(),
         )
@@ -186,6 +188,8 @@ pub fn run() {
             };
             st.load_settings();
             st.load_history();
+            #[cfg(unix)]
+            restrict_log_file_permissions(app.handle());
             st.stats = crate::stats::UsageStats::load(&st.data_dir);
             st.seed_stats_from_history();
             // Warm up the selected Parakeet model in the background so the
@@ -503,6 +507,35 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             let _ = (app, event);
         });
+}
+
+/// Restrict DictFlow's log files to the owner (0600) on Unix.
+///
+/// tauri-plugin-log creates the file with the process umask (usually 0644).
+/// The plugin has no permission hook, so tighten what exists after plugin setup
+/// has run. Files recreated by rotation pick up the umask again until the next
+/// launch re-tightens them.
+#[cfg(unix)]
+fn restrict_log_file_permissions(app: &tauri::AppHandle) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(dir) = app.path().app_log_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_our_log = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("dictflow") && name.ends_with(".log"));
+        if is_our_log {
+            let _ = std::fs::set_permissions(
+                entry.path(),
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
+    }
 }
 
 fn main() {
