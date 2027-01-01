@@ -436,6 +436,10 @@ const OVERLAY_EDGES: [string, string][] = [
   ["right", "Right"],
 ];
 
+const MODE_OPTIONS: [string, string][] = isMac
+  ? [["hold", "Hold key to talk, release to stop"], ["toggle", "Tap to start, tap to stop"], ["double_tap", "Double-tap to start, tap to stop"]]
+  : [["hold", "Hold to talk"], ["toggle", "Toggle"]];
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -499,15 +503,9 @@ function fmtClock(sec: number): string {
 }
 
 function fmtCompact(n: number): string {
-  if (n >= 1_000_000) {
-    const v = n / 1_000_000;
-    return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}M`;
-  }
-  if (n >= 1000) {
-    const v = n / 1000;
-    return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}K`;
-  }
-  return n.toLocaleString();
+  if (n < 1000) return n.toLocaleString();
+  const [v, suffix] = n >= 1_000_000 ? [n / 1_000_000, "M"] : [n / 1000, "K"];
+  return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}${suffix}`;
 }
 
 function fmtClockTime(ts: number): string {
@@ -798,20 +796,32 @@ function refineKeyLabel(key: string | undefined): string {
   return isMac ? key.replaceAll("Alt", "Option") : key;
 }
 
-function refineKeyOptions(current: string | undefined): [string, string][] {
-  const list: [string, string][] = REFINE_KEYS.map(([v, l]) => [v, l]);
+/** `<option>` tags for a value/label list, marking the saved value. */
+function optionTags(pairs: [string, string][], current: string | undefined): string {
+  return pairs
+    .map(([v, l]) => `<option value="${v}" ${current === v ? "selected" : ""}>${l}</option>`)
+    .join("");
+}
+
+/** A preset option list plus the saved value if it is not already listed. */
+function withCurrentOption(
+  preset: [string, string][],
+  current: string | undefined,
+  label: (value: string) => string,
+): [string, string][] {
+  const list: [string, string][] = preset.map(([v, l]) => [v, l]);
   if (current && !list.some(([v]) => v === current)) {
-    list.push([current, refineKeyLabel(current)]);
+    list.push([current, label(current)]);
   }
   return list;
 }
 
+function refineKeyOptions(current: string | undefined): [string, string][] {
+  return withCurrentOption(REFINE_KEYS, current, refineKeyLabel);
+}
+
 function hotkeySelectOptions(current: string | undefined): [string, string][] {
-  const list: [string, string][] = HOTKEYS.map(([v, l]) => [v, l]);
-  if (current && !list.some(([v]) => v === current)) {
-    list.push([current, talkKeyLabel(current)]);
-  }
-  return list;
+  return withCurrentOption(HOTKEYS, current, talkKeyLabel);
 }
 
 function talkKeyLabel(k: string): string {
@@ -1165,13 +1175,13 @@ function viewModels(): string {
           </div>
           <div class="provider-grid">
             <label class="field">Writing style<select id="s1-styling">
-              ${[["casual","Casual"],["semi-casual","Semi-casual"],["semi-formal","Semi-formal"],["formal","Formal"]].map(([v,l]) => `<option value="${v}" ${styling === v ? "selected" : ""}>${l}</option>`).join("")}
+              ${optionTags([["casual","Casual"],["semi-casual","Semi-casual"],["semi-formal","Semi-formal"],["formal","Formal"]], styling)}
             </select></label>
             <label class="field">Structure<select id="s1-structure">
-              ${[["prose","Prose"],["lists","Lists when appropriate"]].map(([v,l]) => `<option value="${v}" ${structure === v ? "selected" : ""}>${l}</option>`).join("")}
+              ${optionTags([["prose","Prose"],["lists","Lists when appropriate"]], structure)}
             </select></label>
             <label class="field">Context<select id="s1-context">
-              ${[["general","General"],["email","Email"]].map(([v,l]) => `<option value="${v}" ${context === v ? "selected" : ""}>${l}</option>`).join("")}
+              ${optionTags([["general","General"],["email","Email"]], context)}
             </select></label>
           </div>
           <div class="set-row">
@@ -1198,7 +1208,7 @@ function viewModels(): string {
             : ""
         }
         ${showConn ? `<div class="provider-grid">
-          <label class="field">Preset<select id="llm-preset">${presets.map(([v, l]) => `<option value="${v}" ${s?.llm_preset === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          <label class="field">Preset<select id="llm-preset">${optionTags(presets, s?.llm_preset)}</select></label>
           <label class="field span-all"><span class="field-head">Process prompt
             <button type="button" class="ghost small" id="llm-prompt-reset">Reset to default</button></span>
             <textarea id="llm-custom" rows="4" placeholder="${esc(DEFAULT_PROCESS_PROMPT)}">${esc(processPromptFor(s?.llm_preset ?? "clean", s?.llm_custom_prompt ?? ""))}</textarea>
@@ -1615,44 +1625,23 @@ function viewSettings(): string {
           `<option value="${m.id}" ${!speech.online && m.id === settings!.model_id ? "selected" : ""}>${esc(m.name)} (${m.engine})${m.downloaded ? "" : " — not downloaded"}</option>`
       )
       .join("");
-  const langOpts = LANGUAGES.map(
-    ([v, l]) => `<option value="${v}" ${settings!.language === v ? "selected" : ""}>${l}</option>`
-  ).join("");
+  const langOpts = optionTags(LANGUAGES, settings!.language);
   const llmReady =
     settings.llm_backend !== "off" &&
     (settings.llm_backend !== "s1_mini" || settings.llm_enabled);
-  const cleanupOpts = CLEANUPS.map(
-    ([v, l]) => `<option value="${v}" ${settings!.cleanup === v ? "selected" : ""}>${l}</option>`
-  ).join("") +
+  const cleanupOpts = optionTags(CLEANUPS, settings!.cleanup) +
     `<option value="medium" ${settings.cleanup === "medium" ? "selected" : ""} ${llmReady ? "" : "disabled"}>Medium — LLM clean${llmReady ? "" : " (set Models → LLM)"}</option>
      <option value="high" ${settings.cleanup === "high" ? "selected" : ""} ${llmReady ? "" : "disabled"}>High — LLM professional${llmReady ? "" : " (set Models → LLM)"}</option>`;
-  const hotkeyOpts = hotkeySelectOptions(settings!.hotkey_key)
-    .map(([v, l]) => `<option value="${v}" ${settings!.hotkey_key === v ? "selected" : ""}>${l}</option>`)
-    .join("");
-  const modeOpts = (isMac
-    ? [["hold", "Hold key to talk, release to stop"], ["toggle", "Tap to start, tap to stop"], ["double_tap", "Double-tap to start, tap to stop"]]
-    : [["hold", "Hold to talk"], ["toggle", "Toggle"]]
-  ).map(([v, l]) => `<option value="${v}" ${settings!.recording_mode === v ? "selected" : ""}>${l}</option>`)
-    .join("");
+  const hotkeyOpts = optionTags(hotkeySelectOptions(settings!.hotkey_key), settings!.hotkey_key);
+  const modeOpts = optionTags(MODE_OPTIONS, settings!.recording_mode);
   const micOpts = `<option value="" ${!settings.audio_device ? "selected" : ""}>${isMac ? "System default" : "Windows default"}</option>` +
     (audioDevices ?? [])
       .map((d) => `<option value="${esc(d.name)}" ${settings!.audio_device === d.name ? "selected" : ""}>${esc(d.name)}${d.is_default ? " (default)" : ""}</option>`)
       .join("");
-  const edgeOpts = OVERLAY_EDGES.map(
-    ([v, l]) => `<option value="${v}" ${settings!.overlay_edge === v ? "selected" : ""}>${l}</option>`
-  ).join("");
-  const pasteOpts = UTILITY_KEYS.map(
-    ([v, l]) => `<option value="${v}" ${settings!.paste_last_key === v ? "selected" : ""}>${l}</option>`
-  ).join("");
-  const copyOpts = UTILITY_KEYS.map(
-    ([v, l]) => `<option value="${v}" ${settings!.copy_last_key === v ? "selected" : ""}>${l}</option>`
-  ).join("");
-  const refineOpts = refineKeyOptions(settings!.refine_selection_key)
-    .map(
-      ([v, l]) =>
-        `<option value="${v}" ${settings!.refine_selection_key === v ? "selected" : ""}>${l}</option>`
-    )
-    .join("");
+  const edgeOpts = optionTags(OVERLAY_EDGES, settings!.overlay_edge);
+  const pasteOpts = optionTags(UTILITY_KEYS, settings!.paste_last_key);
+  const copyOpts = optionTags(UTILITY_KEYS, settings!.copy_last_key);
+  const refineOpts = optionTags(refineKeyOptions(settings!.refine_selection_key), settings!.refine_selection_key);
   return `
     <h1>Settings</h1>
     <p class="page-sub">Everything stays on this PC. No accounts, no telemetry.</p>
@@ -1717,14 +1706,8 @@ function viewOnboard(): string {
   const rec = models.find((m) => m.id === recId);
   const recReady = Boolean(rec?.downloaded);
   const recDl = dlBars[recId];
-  const hotkeyOpts = hotkeySelectOptions(settings?.hotkey_key)
-    .map(([v, l]) => `<option value="${v}" ${settings?.hotkey_key === v ? "selected" : ""}>${l}</option>`)
-    .join("");
-  const modeOpts = (isMac
-    ? [["hold", "Hold key to talk, release to stop"], ["toggle", "Tap to start, tap to stop"], ["double_tap", "Double-tap to start, tap to stop"]]
-    : [["hold", "Hold to talk"], ["toggle", "Toggle"]]
-  ).map(([v, l]) => `<option value="${v}" ${settings?.recording_mode === v ? "selected" : ""}>${l}</option>`)
-    .join("");
+  const hotkeyOpts = optionTags(hotkeySelectOptions(settings?.hotkey_key), settings?.hotkey_key);
+  const modeOpts = optionTags(MODE_OPTIONS, settings?.recording_mode);
   const devices =
     audioDevices === null
       ? `<p class="muted">Click Refresh to list microphones.</p>`
