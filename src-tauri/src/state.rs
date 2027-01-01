@@ -207,38 +207,45 @@ impl AppState {
     }
 }
 
+/// Test-only: a fresh `AppState` backed by a unique temp data dir.
+#[cfg(test)]
+pub(crate) fn test_state() -> AppState {
+    AppState {
+        recording: false,
+        transcribing: false,
+        hotkey_owned: false,
+        active: None,
+        settings: Settings::default(),
+        history: Vec::new(),
+        stats: UsageStats::default(),
+        downloading: HashMap::new(),
+        utility_shortcuts: Vec::new(),
+        refine_busy: AtomicBool::new(false),
+        refining: false,
+        data_dir: test_data_dir("dictflow-test"),
+        transcriber: Transcriber::spawn(std::env::temp_dir()),
+        s1_runtime: S1Runtime::new(),
+        paste_target: None,
+    }
+}
+
+/// Test-only: unique temp directory name for one test's isolated data.
+#[cfg(test)]
+pub(crate) fn test_data_dir(prefix: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::settings::{HistoryItem, NewHistory, HISTORY_LIMIT};
-
-    fn test_state() -> AppState {
-        let dir = std::env::temp_dir().join(format!(
-            "dictflow-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        AppState {
-            recording: false,
-            transcribing: false,
-            hotkey_owned: false,
-            active: None,
-            settings: Settings::default(),
-            history: Vec::new(),
-            stats: UsageStats::default(),
-            downloading: HashMap::new(),
-            utility_shortcuts: Vec::new(),
-            refine_busy: AtomicBool::new(false),
-            refining: false,
-            data_dir: dir,
-            transcriber: Transcriber::spawn(std::env::temp_dir()),
-            s1_runtime: S1Runtime::new(),
-            paste_target: None,
-        }
-    }
 
     #[test]
     fn history_is_capped_at_limit() {

@@ -528,38 +528,8 @@ pub(crate) async fn transcribe_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Transcriber;
-    use crate::settings::{NewHistory, Settings};
-    use crate::stats::UsageStats;
-    use std::collections::HashMap;
-
-    fn test_state() -> AppState {
-        let dir = std::env::temp_dir().join(format!(
-            "dictflow-cancel-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        AppState {
-            recording: false,
-            transcribing: false,
-            hotkey_owned: false,
-            active: None,
-            settings: Settings::default(),
-            history: Vec::new(),
-            stats: UsageStats::default(),
-            downloading: HashMap::new(),
-            utility_shortcuts: Vec::new(),
-            refine_busy: std::sync::atomic::AtomicBool::new(false),
-            refining: false,
-            data_dir: dir,
-            transcriber: Transcriber::spawn(std::env::temp_dir()),
-            s1_runtime: crate::s1_runtime::S1Runtime::new(),
-            paste_target: None,
-        }
-    }
+    use crate::settings::NewHistory;
+    use crate::state::test_state;
 
     #[test]
     fn cancel_does_not_touch_stats() {
