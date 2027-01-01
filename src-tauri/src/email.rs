@@ -18,6 +18,8 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use crate::clean::capitalize_first;
+
 /// Recognised closings, longest/most-specific first so the alternation and the
 /// last-occurrence scan prefer "best regards" over "regards", etc.
 const CLOSINGS: &[(&str, &str)] = &[
@@ -148,14 +150,6 @@ fn normalize_body(body: &str) -> String {
 
 fn strip_trailing_punct(s: &str) -> String {
     s.trim().trim_end_matches([',', '.', ';', ':', '!', '?']).trim().to_owned()
-}
-
-fn capitalize_first(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
 }
 
 fn title_case_words(s: &str) -> String {

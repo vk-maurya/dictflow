@@ -365,7 +365,6 @@ fn try_bullet_list(text: &str) -> Option<String> {
 }
 
 const DISCARD: &[&str] = &["scratch that", "never mind", "disregard that"];
-const PRONOUNS: &[&str] = &["i", "we", "they", "he", "she", "you"];
 
 /// Conservative backtrack: drop a clause after “scratch that” / “never mind”,
 /// and rewrite “X actually Y” / “X I mean Y” when X is not a pronoun.
@@ -403,7 +402,7 @@ fn rewrite_actually(text: &str) -> String {
     while i < toks.len() {
         if toks[i].eq_ignore_ascii_case("actually") && i + 1 < toks.len() && !out.is_empty() {
             let prev = out.last().unwrap().trim_matches(|c: char| c.is_ascii_punctuation());
-            if !PRONOUNS.contains(&prev.to_ascii_lowercase().as_str()) {
+            if !crate::clean::PRONOUNS.contains(&prev.to_ascii_lowercase().as_str()) {
                 out.pop();
                 out.push(toks[i + 1].to_owned());
                 i += 2;

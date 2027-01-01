@@ -41,7 +41,7 @@ const KEPT_DOUBLES: &[&str] = &["very", "really", "so", "no"];
 const CONJUNCTIONS: &[&str] = &["and", "or", "but"];
 
 /// A pronoun restart needs a two-word match, never a single word.
-const PRONOUNS: &[&str] = &["i", "we", "they", "he", "she", "you"];
+pub(crate) const PRONOUNS: &[&str] = &["i", "we", "they", "he", "she", "you"];
 
 /// A lone `sorry` only restarts when the repair opens with a preposition.
 const PREPOSITIONS: &[&str] = &["in", "at", "on", "from", "near", "into", "by", "with"];
@@ -73,7 +73,7 @@ fn is_number_like(word: &str) -> bool {
     NUMBER_WORDS.contains(&lower(word).as_str())
 }
 
-fn capitalize_first(word: &str) -> String {
+pub(crate) fn capitalize_first(word: &str) -> String {
     let mut chars = word.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
