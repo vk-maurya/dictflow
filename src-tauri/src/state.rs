@@ -183,6 +183,27 @@ impl AppState {
         self.save_history();
     }
 
+    /// After a panic was caught in a talk-key edge: abort any live take and
+    /// clear the recording flags so the next edge starts clean. Tells the
+    /// capture thread to stop and cancels any segment worker; the dropped
+    /// take has no history item, so nothing references a partial WAV.
+    /// Returns true when a recording was active (callers emit the UI event).
+    pub(crate) fn reset_talk_state(&mut self) -> bool {
+        let had_active = if let Some(rec) = self.active.take() {
+            rec.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(segments) = rec.segments {
+                segments.cancel();
+            }
+            true
+        } else {
+            false
+        };
+        self.recording = false;
+        self.transcribing = false;
+        self.hotkey_owned = false;
+        had_active
+    }
+
     /// First launch after upgrade: fill the ledger from whatever history is
     /// still on disk. Later clear-all leaves stats.json alone.
     pub(crate) fn seed_stats_from_history(&mut self) {
@@ -205,6 +226,21 @@ impl AppState {
         }
         self.stats.save(&self.data_dir);
     }
+}
+
+/// Lock the app state without dying on a poisoned mutex. A panic while the
+/// guard was held poisons the lock; `unwrap_or_else(|e| e.into_inner())`
+/// recovers the inner state instead of `unwrap()`-panicking on every later
+/// use. The hotkey path calls this (see `recover_talk_state` in `main.rs` for
+/// the consistency reset after a caught panic); other commands still `unwrap`.
+pub(crate) fn lock_state<'a>(
+    state: &'a Mutex<AppState>,
+    site: &str,
+) -> std::sync::MutexGuard<'a, AppState> {
+    state.lock().unwrap_or_else(|poisoned| {
+        log::warn!("AppState mutex was poisoned at {site}; using recovered state");
+        poisoned.into_inner()
+    })
 }
 
 /// Test-only: a fresh `AppState` backed by a unique temp data dir.
@@ -327,5 +363,75 @@ mod tests {
         s.load_settings();
         assert_eq!(s.settings.language, "en");
         let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    /// A panic while `AppState` was locked poisons the mutex; the talk-key
+    /// path must still be able to lock it and reset the take state.
+    #[test]
+    fn lock_state_recovers_poisoned_mutex_and_resets_talk_state() {
+        let state = Arc::new(Mutex::new(test_state()));
+        let s = state.clone();
+        let _ = std::thread::spawn(move || {
+            let mut guard = s.lock().unwrap();
+            guard.recording = true;
+            guard.transcribing = true;
+            guard.hotkey_owned = true;
+            panic!("panic while holding AppState");
+        })
+        .join();
+        assert!(state.is_poisoned(), "test must actually poison the mutex");
+        assert!(state.lock().is_err(), "plain lock must fail while poisoned");
+
+        // `unwrap()` would panic here; the helper recovers the inner state.
+        let mut guard = lock_state(&state, "test");
+        assert!(guard.recording, "state written before the panic is preserved");
+        assert!(!guard.reset_talk_state(), "no active take to abort");
+        assert!(!guard.recording && !guard.transcribing && !guard.hotkey_owned);
+        drop(guard);
+
+        // `recover_talk_state` calls `clear_poison()` once the state is
+        // consistent, so plain `unwrap()` locks work again for other commands.
+        state.clear_poison();
+        assert!(state.lock().is_ok(), "clear_poison restores plain locks");
+        let guard = lock_state(&state, "test again");
+        assert!(!guard.recording);
+    }
+
+    /// Recovery aborts a live take: the capture thread is told to stop and
+    /// the flags are cleared even when the lock is poisoned.
+    #[test]
+    fn reset_talk_state_aborts_live_take() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s1_stop = stop.clone();
+        let state = Arc::new(Mutex::new(test_state()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.recording = true;
+            guard.hotkey_owned = true;
+            guard.active = Some(ActiveRecording {
+                samples: Arc::new(Mutex::new(Vec::new())),
+                sample_rate: 16_000,
+                stop: s1_stop,
+                done: Arc::new(AtomicBool::new(true)),
+                started_at: std::time::Instant::now(),
+                stream_error: Arc::new(AtomicBool::new(false)),
+                segments: None,
+            });
+        }
+        let s = state.clone();
+        let _ = std::thread::spawn(move || {
+            let mut guard = s.lock().unwrap();
+            guard.transcribing = true;
+            panic!("panic while transcribing");
+        })
+        .join();
+
+        let mut guard = lock_state(&state, "recover");
+        assert!(guard.reset_talk_state(), "must report the aborted take");
+        assert!(!guard.recording && !guard.transcribing && !guard.hotkey_owned);
+        assert!(guard.active.is_none());
+        drop(guard);
+        // The capture thread polls this flag every 50 ms and then exits.
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

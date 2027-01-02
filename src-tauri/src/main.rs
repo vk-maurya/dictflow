@@ -60,7 +60,7 @@ use crate::commands::*;
 use crate::dictation::{cancel_dictation, toggle_recording, transcribe_file};
 use crate::models::EngineKind;
 use crate::perm::{get_permissions, request_permission};
-use crate::state::AppState;
+use crate::state::{lock_state, AppState};
 use crate::sys::{open_accessibility_settings, open_input_monitoring_settings, open_mic_settings};
 
 /// Start a hotkey-owned take and announce it to the UI. Shared by the toggle,
@@ -251,7 +251,12 @@ pub fn run() {
                     // Contain any panic to this edge: a single failing handler
                     // must never kill the consumer loop and every talk key.
                     let fut = handle_talk_edge(&hk_app, edge, &mut last_tap_end);
-                    run_edge_guarded(edge, fut).await;
+                    if !run_edge_guarded(edge, fut).await {
+                        // A panic may have escaped while AppState was locked,
+                        // poisoning the mutex. Recover the state so the next
+                        // edge does not panic at every `lock()`.
+                        recover_talk_state(&hk_app);
+                    }
                 }
             });
             Ok(())
@@ -356,7 +361,7 @@ async fn handle_talk_edge(
         crate::hotkey::TalkEdge::Pressed => {
             let (mode, recording, transcribing) = {
                 let s: State<'_, Mutex<AppState>> = hk_app.state();
-                let guard = s.lock().unwrap();
+                let guard = lock_state(&s, "handle_talk_edge");
                 (
                     guard.settings.recording_mode.clone(),
                     guard.recording,
@@ -413,7 +418,7 @@ async fn handle_talk_edge(
         crate::hotkey::TalkEdge::Released => {
             let (mode, recording, owned) = {
                 let s: State<'_, Mutex<AppState>> = hk_app.state();
-                let guard = s.lock().unwrap();
+                let guard = lock_state(&s, "handle_talk_edge");
                 (
                     guard.settings.recording_mode.clone(),
                     guard.recording,
@@ -441,12 +446,12 @@ async fn handle_talk_edge(
         crate::hotkey::TalkEdge::Cancel => {
             let owned = {
                 let s: State<'_, Mutex<AppState>> = hk_app.state();
-                let guard = s.lock().unwrap();
+                let guard = lock_state(&s, "handle_talk_edge");
                 guard.recording && guard.hotkey_owned
             };
             if owned {
                 let st: State<'_, Mutex<AppState>> = hk_app.state();
-                let mut guard = st.lock().unwrap();
+                let mut guard = lock_state(&st, "handle_talk_edge");
                 match crate::dictation::cancel_recording(&mut guard) {
                     Ok(()) => {
                         drop(guard);
@@ -460,12 +465,12 @@ async fn handle_talk_edge(
         crate::hotkey::TalkEdge::Escape => {
             let recording = {
                 let s: State<'_, Mutex<AppState>> = hk_app.state();
-                let rec = s.lock().unwrap().recording;
+                let rec = lock_state(&s, "handle_talk_edge").recording;
                 rec
             };
             if recording {
                 let st: State<'_, Mutex<AppState>> = hk_app.state();
-                let mut guard = st.lock().unwrap();
+                let mut guard = lock_state(&st, "handle_talk_edge");
                 match crate::dictation::cancel_recording(&mut guard) {
                     Ok(()) => {
                         drop(guard);
@@ -477,6 +482,23 @@ async fn handle_talk_edge(
             }
         }
     }
+}
+
+/// Undo the live-recording flags after a panic in a talk-key edge. A panic
+/// while `AppState` was locked poisons the mutex, and `recording` /
+/// `transcribing` / `hotkey_owned` can be left set with no live take. Lock
+/// poison-tolerantly, abort the take and reset so the next edge starts clean.
+fn recover_talk_state(app: &tauri::AppHandle) {
+    let st: State<'_, Mutex<AppState>> = app.state();
+    let had_active = lock_state(&st, "recover_talk_state").reset_talk_state();
+    // The state is consistent again, so drop the poison flag: other commands
+    // (UI, tray) still lock with `unwrap()` and would panic on a poisoned mutex.
+    st.clear_poison();
+    if had_active {
+        let _ = app.emit(crate::events::RECORDING, false);
+    }
+    let _ = app.emit(crate::events::TRANSCRIBING, false);
+    log::warn!("talk-key state reset after panic (recording/transcribing cleared)");
 }
 
 /// Await one talk-key edge, turning a panic into a log line. The hotkey
@@ -491,15 +513,24 @@ where
     match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
         Ok(()) => true,
         Err(payload) => {
-            let msg = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("unknown panic");
+            let msg = panic_payload_message(&payload);
             log::error!("hotkey edge {edge:?} panicked, loop continues: {msg}");
             false
         }
     }
+}
+
+/// Extract the message from a `catch_unwind` payload. `panic!("literal")`
+/// yields `&'static str`; `panic!("{}", x)` / `panic_any(String)` yields
+/// `String`; anything else is described generically.
+fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        return (*s).to_owned();
+    }
+    if let Some(s) = payload.downcast_ref::<String>() {
+        return s.clone();
+    }
+    "unknown panic".to_owned()
 }
 
 fn main() {
@@ -508,8 +539,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::run_edge_guarded;
+    use super::{panic_payload_message, run_edge_guarded};
     use crate::hotkey::TalkEdge;
+    use futures_util::FutureExt as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -547,14 +579,44 @@ mod tests {
     }
 
     /// A `String` panic payload is logged too (not only `&'static str`).
+    /// `panic!("{}", …)` formats, so the payload is a `String` and this
+    /// exercises the `downcast_ref::<String>()` branch.
     #[test]
     fn edge_guard_reports_string_payload() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("tokio runtime");
+        let payload = rt
+            .block_on(std::panic::AssertUnwindSafe(async {
+                panic!("{}", "byte index 80 is not a char boundary");
+            })
+            .catch_unwind())
+            .expect_err("panic must be caught");
+        assert!(payload.is::<String>(), "formatted panic must carry a String");
+        assert_eq!(
+            panic_payload_message(&payload),
+            "byte index 80 is not a char boundary"
+        );
+
         let ok = rt.block_on(run_edge_guarded(TalkEdge::Pressed, async {
-            panic!("byte index 80 is not a char boundary");
+            panic!("{}", "byte index 80 is not a char boundary");
         }));
         assert!(!ok);
+    }
+
+    #[test]
+    fn edge_guard_reports_str_payload() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("tokio runtime");
+        let ok = rt.block_on(run_edge_guarded(TalkEdge::Pressed, async {
+            panic!("literal str payload");
+        }));
+        assert!(!ok);
+        let payload = std::panic::catch_unwind(|| {
+            std::panic::panic_any(42u32);
+        })
+        .expect_err("panic_any must unwind");
+        assert_eq!(panic_payload_message(&payload), "unknown panic");
     }
 }
