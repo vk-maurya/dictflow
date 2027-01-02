@@ -1,21 +1,8 @@
 import "./overlay.css";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-
-type Phase = "idle" | "recording" | "transcribing" | "refining";
-
-interface AppStatus {
-  recording: boolean;
-  transcribing: boolean;
-  refining?: boolean;
-}
-
-interface LevelPayload {
-  peak: number;
-  rms?: number;
-  bins?: number[];
-  elapsed?: number;
-}
+import { ipc } from "./lib/ipc";
+import { derivePhase } from "./lib/phase";
+import type { AppStatus, LevelPayload, Phase } from "./types";
 
 const BAR_COUNT = 40;
 const BAR_W = 2.5;
@@ -82,29 +69,26 @@ function reportHitRect(): void {
   if (!el) return;
   const target: Phase = phase;
   const { w, h } = HIT_SIZE[target];
-  void invoke("set_overlay_hit_rect", {
-    x: Math.round((document.body.clientWidth - w) / 2),
-    y: Math.round((document.body.clientHeight - h) / 2),
+  void ipc.setOverlayHitRect(
+    Math.round((document.body.clientWidth - w) / 2),
+    Math.round((document.body.clientHeight - h) / 2),
     w,
     h,
-  }).catch(() => undefined);
+  ).catch(() => undefined);
   window.setTimeout(() => {
     if (phase !== target) return; // a newer morph already reported
     const r = el.getBoundingClientRect();
-    void invoke("set_overlay_hit_rect", {
-      x: Math.round(r.left),
-      y: Math.round(r.top),
-      w: Math.round(r.width),
-      h: Math.round(r.height),
-    }).catch(() => undefined);
+    void ipc.setOverlayHitRect(
+      Math.round(r.left),
+      Math.round(r.top),
+      Math.round(r.width),
+      Math.round(r.height),
+    ).catch(() => undefined);
   }, 340);
 }
 
 function applyStatus(s: AppStatus): void {
-  if (s.recording) setPhase("recording");
-  else if (s.transcribing) setPhase("transcribing");
-  else if (s.refining) setPhase("refining");
-  else setPhase("idle");
+  setPhase(derivePhase(s));
 }
 
 function applyLevel(p: LevelPayload): void {
@@ -202,7 +186,7 @@ async function toggleFromOverlay(): Promise<void> {
   if (phase === "transcribing" || phase === "refining" || toggling) return;
   toggling = true;
   try {
-    await invoke("toggle_recording");
+    await ipc.toggleRecording();
   } catch {
     /* status poll reconciles */
   } finally {
@@ -225,7 +209,7 @@ function queueMove(dx: number, dy: number): void {
       const next = pending;
       pending = null;
       try {
-        await invoke("move_overlay_by", { dx: next.dx, dy: next.dy });
+        await ipc.moveOverlayBy(next.dx, next.dy);
       } catch {
         break;
       }
@@ -264,10 +248,10 @@ async function boot(): Promise<void> {
       e.preventDefault();
       press = { sx: e.screenX, sy: e.screenY };
       dragged = false;
-      void invoke("begin_overlay_move");
+      void ipc.beginOverlayMove();
       host.setPointerCapture(e.pointerId);
       // Keep the backend hover gate from flipping to pass-through mid-drag.
-      void invoke("set_overlay_drag", { active: true }).catch(() => undefined);
+      void ipc.setOverlayDrag(true).catch(() => undefined);
     });
     host.addEventListener("pointermove", onPointerMove);
     const onRelease = (e: PointerEvent) => {
@@ -282,8 +266,8 @@ async function boot(): Promise<void> {
       const hadPress = press !== null;
       resetPress();
       void (async () => {
-        await invoke("end_overlay_move", { moved: wasDrag }).catch(() => undefined);
-        await invoke("set_overlay_drag", { active: false }).catch(() => undefined);
+        await ipc.endOverlayMove(wasDrag).catch(() => undefined);
+        await ipc.setOverlayDrag(false).catch(() => undefined);
         if (!wasDrag && hadPress) await toggleFromOverlay();
       })();
     };
@@ -292,7 +276,7 @@ async function boot(): Promise<void> {
   }
 
   await listen<string>("dictflow://overlay-edge", (e) => applyEdge(e.payload));
-  const saved = await invoke<{ overlay_edge?: string }>("get_settings").catch(() => null);
+  const saved = await ipc.getSettings().catch(() => null);
   if (saved?.overlay_edge) applyEdge(saved.overlay_edge);
 
   // The pointer is tracked natively: a window that is not active gets no
@@ -322,7 +306,7 @@ async function boot(): Promise<void> {
   });
 
   setInterval(async () => {
-    const s = await invoke<AppStatus>("get_status").catch(() => null);
+    const s = await ipc.getStatus().catch(() => null);
     if (s) applyStatus(s);
   }, 500);
 
