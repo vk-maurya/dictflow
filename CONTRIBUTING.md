@@ -16,9 +16,15 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Frontend runs on
-push. Rust check / clippy / test: Actions → ci → Run workflow (runs on both
-`windows-latest` and `macos-latest`).
+CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml). The frontend job
+(`npm ci` + `npm run build`) and the Rust jobs (`rust-windows` on
+`windows-latest`, `rust-macos` on `macos-latest`: `cargo check --locked`,
+`cargo clippy --locked -- -D warnings`, `cargo test --locked`) run on every
+push, pull request and `workflow_dispatch`. The `audit` job runs `npm audit`
+on production dependencies (blocking) and `cargo audit` (advisory until the
+dependency updates land) weekly on a schedule. PRs also get an automated Claude
+review from
+[`.github/workflows/claude-review.yml`](.github/workflows/claude-review.yml).
 
 ## Ground rules
 
