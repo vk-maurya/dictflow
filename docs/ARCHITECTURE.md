@@ -109,7 +109,7 @@ state (`Arc<Mutex<…>>`, `Arc<AtomicBool>`, `mpsc::Sender`).
 ## Frontend (`src/`)
 
 Framework-free TypeScript + Vite: a tiny view router (`renderView`) over
-`Dashboard / Dictate / Models / Setup / History / Dictionary / Insights / Settings`
+`Dictate / History (with a Stats tab) / Dictionary / AI Models / Settings`
 plus a first-run onboarding shell. Second window `overlay.html` / `src/overlay.ts`
 is the always-on-top pill. Tauri `invoke` + event listeners, toasts. No state
 library — module-level caches refreshed from commands.
