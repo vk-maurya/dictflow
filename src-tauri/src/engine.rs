@@ -265,7 +265,9 @@ fn transcribe_whisper(
     let model_path = entry
         .single_path(data_dir)
         .context("not a single-file model")?;
-    if !model_path.exists() {
+    // Same exact-size rule as `ModelEntry::is_downloaded`: a truncated or
+    // zero-byte leftover must not be handed to whisper-cli.
+    if !entry.files.first().is_some_and(|f| f.is_complete_at(&model_path)) {
         anyhow::bail!(
             "model not downloaded yet: {} (open Models and download it first)",
             model_path.display()

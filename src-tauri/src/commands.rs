@@ -130,30 +130,368 @@ async fn wait_for_cancel(cancel: &AtomicBool) {
     }
 }
 
-async fn download_verified(
+/// Timeouts for every downloaded file (model weights, S1-mini files, runtime).
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Lower bound for the overall per-file budget (small files, and fallback
+/// when the pinned size is unknown).
+const DOWNLOAD_MIN_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Slow-but-steady floor used to scale the overall budget with file size:
+/// 128 KiB/s (~1 Mbps). A 653 MB encoder gets ~83 min of transfer time at
+/// this rate instead of being killed by a fixed 15-minute cap.
+const DOWNLOAD_SLOW_FLOOR_BYTES_PER_SEC: u64 = 128 * 1024;
+/// Startup/teardown slack added on top of the transfer allowance.
+const DOWNLOAD_TOTAL_GRACE: Duration = Duration::from_secs(5 * 60);
+/// Hard safety ceiling so a wedged transfer cannot hold the download slot
+/// forever even when the pinned size is huge.
+const DOWNLOAD_MAX_TOTAL_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
+/// Redirect hops allowed for one download (HuggingFace: cache host, then CDN;
+/// GitHub: release host, then asset CDN).
+const DOWNLOAD_MAX_REDIRECTS: usize = 5;
+const DOWNLOAD_PROGRESS_STEP: u64 = 256 * 1024;
+
+/// Overall time budget for one file of `expected_bytes`.
+///
+/// Scales with the pinned size so a large model (the default Parakeet encoder
+/// is ~653 MB) still finishes on a slow connection: grace + size at a
+/// 128 KiB/s floor, floored at 15 min and capped at 4 h. `None` (size unknown
+/// before the request) returns `None`: the connect and read-idle timeouts
+/// still bound a stalled transfer.
+fn download_total_timeout(expected_bytes: Option<u64>) -> Option<Duration> {
+    let bytes = expected_bytes?;
+    let transfer_secs = bytes.div_ceil(DOWNLOAD_SLOW_FLOOR_BYTES_PER_SEC);
+    let scaled = DOWNLOAD_TOTAL_GRACE.saturating_add(Duration::from_secs(transfer_secs));
+    Some(scaled.clamp(
+        DOWNLOAD_MIN_TOTAL_TIMEOUT,
+        DOWNLOAD_MAX_TOTAL_TIMEOUT,
+    ))
+}
+
+/// Human-readable duration for timeout error messages ("88 min", "2 h", "45 s").
+fn describe_timeout(limit: Duration) -> String {
+    let secs = limit.as_secs();
+    if secs >= 3600 {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours} h")
+        } else {
+            format!("{hours} h {mins} min")
+        }
+    } else if secs >= 60 {
+        let mins = secs / 60;
+        if secs.is_multiple_of(60) {
+            format!("{mins} min")
+        } else {
+            format!("{mins} min {} s", secs % 60)
+        }
+    } else if secs == 0 {
+        format!("{} ms", limit.as_millis())
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// Whether a redirect from `initial_host` to `next` may be followed.
+///
+/// Only HTTPS is allowed (no downgrade), and only the upstream host itself or
+/// its known CDN suffix: `huggingface.co` → `*.huggingface.co` / `*.hf.co`
+/// (HuggingFace serves cached non-LFS files from the same host and LFS files
+/// from `*.hf.co`), `github.com` → `*.githubusercontent.com` (release assets).
+/// Any other host is refused so a redirect cannot swap the payload onto an
+/// arbitrary server.
+fn redirect_allowed(initial_host: &str, next: &reqwest::Url) -> bool {
+    if next.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = next.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if host == initial_host {
+        return true;
+    }
+    match initial_host {
+        "huggingface.co" => {
+            host == "hf.co" || host.ends_with(".hf.co") || host.ends_with(".huggingface.co")
+        }
+        "github.com" => host.ends_with(".githubusercontent.com"),
+        _ => false,
+    }
+}
+
+/// HTTP client for one pinned download URL: HTTPS-only, bounded connect, read
+/// idle and total time, and a redirect policy restricted to the upstream CDN.
+fn download_client(url: &str) -> Result<reqwest::Client, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("download URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("download URL must use https".to_owned());
+    }
+    let initial_host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > DOWNLOAD_MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        if redirect_allowed(&initial_host, attempt.url()) {
+            attempt.follow()
+        } else {
+            let host = attempt
+                .url()
+                .host_str()
+                .unwrap_or("unknown host")
+                .to_owned();
+            attempt.error(format!("refused redirect to {host}"))
+        }
+    });
+    reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(DOWNLOAD_READ_IDLE_TIMEOUT)
+        .redirect(policy)
+        .build()
+        .map_err(|e| format!("download client: {e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyError {
+    /// The stream sent more bytes than the pinned size.
+    Overflow { expected: u64, got: u64 },
+    /// The stream ended before reaching the pinned size.
+    Incomplete { expected: u64, got: u64 },
+    /// The SHA-256 of the received bytes differs from the pinned value.
+    ChecksumMismatch,
+}
+
+/// Incremental SHA-256 + exact-size checker for one download stream.
+///
+/// Chunks are hashed only after the size cap accepts them, so a stream that
+/// would cross the pinned byte count is rejected on the first offending chunk
+/// (before anything beyond `expected_bytes` is written or hashed). The pinned
+/// size is exact, with no slack: byte counts in the catalog are measured from
+/// the upstream file at its pinned revision.
+struct StreamVerify {
+    expected_bytes: Option<u64>,
+    received: u64,
+    hash: Sha256,
+}
+
+impl StreamVerify {
+    fn new(expected_bytes: Option<u64>) -> Self {
+        Self {
+            expected_bytes,
+            received: 0,
+            hash: Sha256::new(),
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Result<(), VerifyError> {
+        let next = self.received.saturating_add(chunk.len() as u64);
+        if let Some(expected) = self.expected_bytes {
+            if next > expected {
+                return Err(VerifyError::Overflow {
+                    expected,
+                    got: next,
+                });
+            }
+        }
+        self.hash.update(chunk);
+        self.received = next;
+        Ok(())
+    }
+
+    /// Finalize the stream: the byte count must equal `expected_bytes` (when
+    /// pinned) and the SHA-256 must equal `expected_sha256` (when pinned).
+    fn finish(self, expected_sha256: Option<&str>) -> Result<u64, VerifyError> {
+        if let Some(expected) = self.expected_bytes {
+            if self.received != expected {
+                return Err(VerifyError::Incomplete {
+                    expected,
+                    got: self.received,
+                });
+            }
+        }
+        if let Some(expected) = expected_sha256 {
+            let actual = format!("{:x}", self.hash.finalize());
+            if actual != expected {
+                return Err(VerifyError::ChecksumMismatch);
+            }
+        }
+        Ok(self.received)
+    }
+}
+
+fn verify_error_message(file: &str, err: VerifyError) -> String {
+    match err {
+        VerifyError::Overflow { expected, got } => format!(
+            "{file} exceeded its pinned size: expected {expected} bytes, server sent at least {got}"
+        ),
+        VerifyError::Incomplete { expected, got } => {
+            format!("{file} is incomplete: expected {expected} bytes, got {got}")
+        }
+        VerifyError::ChecksumMismatch => format!("{file} failed checksum verification"),
+    }
+}
+
+/// Streams a file into a `.part` file while hashing and counting chunks.
+/// It has no knowledge of where the bytes come from, so tests can drive it
+/// with any byte source; `download_stream` is the HTTP source.
+///
+/// Dropping a `VerifiedPart` that was not committed closes the handle and
+/// deletes the `.part` file, so a cancelled, timed-out, or failed download
+/// can never leave a partial file behind or touch the final destination.
+struct VerifiedPart<'a> {
+    file: &'a str,
+    dest: &'a Path,
+    part: std::path::PathBuf,
+    out: Option<tokio::fs::File>,
+    verify: StreamVerify,
+    committed: bool,
+}
+
+impl<'a> VerifiedPart<'a> {
+    async fn create(
+        file: &'a str,
+        dest: &'a Path,
+        expected_bytes: Option<u64>,
+    ) -> Result<Self, String> {
+        let part = dest.with_extension("part");
+        // A leftover `.part` from a crashed run is never resumed or trusted.
+        let _ = std::fs::remove_file(&part);
+        let out = tokio::fs::File::create(&part)
+            .await
+            .map_err(|e| format!("create {}: {e}", part.display()))?;
+        Ok(Self {
+            file,
+            dest,
+            part,
+            out: Some(out),
+            verify: StreamVerify::new(expected_bytes),
+            committed: false,
+        })
+    }
+
+    async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt as _;
+        self.verify
+            .push(chunk)
+            .map_err(|e| verify_error_message(self.file, e))?;
+        self.out
+            .as_mut()
+            .ok_or_else(|| "download already finished".to_owned())?
+            .write_all(chunk)
+            .await
+            .map_err(|e| format!("write {}: {e}", self.file))
+    }
+
+    /// Flush, verify the final size + SHA-256, and move `.part` into place.
+    /// On any failure the `.part` file is removed (by `Drop`) and `dest` is
+    /// left untouched.
+    async fn commit(mut self, expected_sha256: Option<&str>) -> Result<u64, String> {
+        use tokio::io::AsyncWriteExt as _;
+        if let Some(out) = self.out.as_mut() {
+            if let Err(e) = out.flush().await {
+                return Err(format!("flush {}: {e}", self.file));
+            }
+        }
+        // Close the handle before renaming (Windows requires it).
+        self.out = None;
+        let verify = std::mem::replace(&mut self.verify, StreamVerify::new(None));
+        let received = verify
+            .finish(expected_sha256)
+            .map_err(|e| verify_error_message(self.file, e))?;
+        if self.dest.exists() {
+            std::fs::remove_file(self.dest)
+                .map_err(|e| format!("replace {}: {e}", self.file))?;
+        }
+        std::fs::rename(&self.part, self.dest)
+            .map_err(|e| format!("install {}: {e}", self.file))?;
+        self.committed = true;
+        Ok(received)
+    }
+}
+
+impl Drop for VerifiedPart<'_> {
+    fn drop(&mut self) {
+        // Close the handle first: Windows refuses to delete an open file.
+        self.out = None;
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.part);
+        }
+    }
+}
+
+/// Outcome of the source-driven part of a download (before commit).
+#[derive(Debug)]
+enum SourceOutcome {
+    Done,
+    Cancelled,
+}
+
+/// Drive the cancel -> stage -> timeout -> verify -> commit state machine.
+///
+/// Cancellation is checked before the source starts and between chunks (and
+/// while waiting for headers / the next chunk in `download_stream`). On
+/// cancel, source error, verification failure, or overall `total_timeout`,
+/// the `.part` file is deleted (via `VerifiedPart::drop`) and `dest` is never
+/// touched. `total_timeout` of `None` relies on the connect + read-idle
+/// timeouts alone.
+///
+/// `source` takes ownership of the staged file and hands it back on success:
+/// `download_stream` is the HTTP source, and tests pass a plain byte source.
+async fn stage_download<'a, 'c, F, Fut>(
+    file: &'a str,
+    dest: &'a Path,
+    expected_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
+    total_timeout: Option<Duration>,
+    cancel: &'c AtomicBool,
+    source: F,
+) -> Result<u64, String>
+where
+    F: FnOnce(VerifiedPart<'a>, &'c AtomicBool) -> Fut,
+    Fut: std::future::Future<Output = Result<(VerifiedPart<'a>, SourceOutcome), String>>,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err("download cancelled".to_owned());
+    }
+    let destination = VerifiedPart::create(file, dest, expected_bytes).await?;
+    let staged = async {
+        let (destination, outcome) = source(destination, cancel).await?;
+        match outcome {
+            SourceOutcome::Done => Ok::<VerifiedPart<'a>, String>(destination),
+            SourceOutcome::Cancelled => Err("download cancelled".to_owned()),
+        }
+    };
+    let destination = match total_timeout {
+        Some(limit) => match tokio::time::timeout(limit, staged).await {
+            Ok(result) => result?,
+            Err(_) => {
+                // `timeout` dropped the future (and with it the staged file,
+                // whose `Drop` deletes the `.part` file).
+                return Err(format!(
+                    "download {file} timed out after {} (no resume support — please retry on a faster connection)",
+                    describe_timeout(limit)
+                ));
+            }
+        },
+        None => staged.await?,
+    };
+    destination.commit(expected_sha256).await
+}
+
+async fn download_stream<'a>(
     app: &tauri::AppHandle,
     model_id: &str,
     url: &str,
-    dest: &Path,
-    expected_bytes: Option<u64>,
-    expected_sha256: &str,
+    mut destination: VerifiedPart<'a>,
     cancel: &AtomicBool,
-) -> Result<u64, String> {
-    let file = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("download")
-        .to_owned();
-    let part = dest.with_extension("part");
-    let _ = std::fs::remove_file(&part);
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("download client: {e}"))?;
+) -> Result<(VerifiedPart<'a>, SourceOutcome), String> {
+    let file = destination.file;
+    let expected_bytes = destination.verify.expected_bytes;
+    let client = download_client(url)?;
     let resp = tokio::select! {
         result = client.get(url).send() => result.map_err(|e| format!("download {file}: {e}"))?,
-        _ = wait_for_cancel(cancel) => return Err("download cancelled".to_owned()),
+        _ = wait_for_cancel(cancel) => return Ok((destination, SourceOutcome::Cancelled)),
     };
     if !resp.status().is_success() {
         return Err(format!(
@@ -161,77 +499,159 @@ async fn download_verified(
             resp.status()
         ));
     }
-    let mut out = tokio::fs::File::create(&part)
-        .await
-        .map_err(|e| format!("create {}: {e}", part.display()))?;
+    // A declared Content-Length that disagrees with the pinned size means the
+    // server is about to send the wrong payload: refuse before writing a byte.
+    if let (Some(expected), Some(declared)) = (expected_bytes, resp.content_length()) {
+        if declared != expected {
+            return Err(verify_error_message(
+                file,
+                if declared > expected {
+                    VerifyError::Overflow {
+                        expected,
+                        got: declared,
+                    }
+                } else {
+                    VerifyError::Incomplete {
+                        expected,
+                        got: declared,
+                    }
+                },
+            ));
+        }
+    }
     let total = expected_bytes.or(resp.content_length());
-    let mut received = 0u64;
     let mut last_emit = 0u64;
-    let mut hash = Sha256::new();
     use futures_util::StreamExt as _;
-    use tokio::io::AsyncWriteExt as _;
     let mut stream = resp.bytes_stream();
     loop {
         let next = tokio::select! {
             chunk = stream.next() => chunk,
-            _ = wait_for_cancel(cancel) => {
-                drop(out);
-                let _ = std::fs::remove_file(&part);
-                return Err("download cancelled".to_owned());
-            }
+            _ = wait_for_cancel(cancel) => return Ok((destination, SourceOutcome::Cancelled)),
         };
         let Some(chunk) = next else {
             break;
         };
         let chunk = chunk.map_err(|e| format!("download {file}: {e}"))?;
-        if let Some(expected) = expected_bytes {
-            if received.saturating_add(chunk.len() as u64) > expected {
-                drop(out);
-                let _ = std::fs::remove_file(&part);
-                return Err(format!("{file} exceeded its pinned size"));
-            }
-        }
-        out.write_all(&chunk)
-            .await
-            .map_err(|e| format!("write {file}: {e}"))?;
-        hash.update(&chunk);
-        received += chunk.len() as u64;
-        if received.saturating_sub(last_emit) >= 256 * 1024 {
-            last_emit = received;
+        destination.write_chunk(&chunk).await?;
+        if destination.verify.received.saturating_sub(last_emit) >= DOWNLOAD_PROGRESS_STEP {
+            last_emit = destination.verify.received;
             let _ = app.emit(
                 crate::events::DOWNLOAD_PROGRESS,
                 DownloadProgress {
                     model_id: model_id.to_owned(),
-                    file: file.clone(),
-                    received,
+                    file: file.to_owned(),
+                    received: destination.verify.received,
                     total,
                 },
             );
         }
     }
-    out.flush()
-        .await
-        .map_err(|e| format!("flush {file}: {e}"))?;
-    drop(out);
-    if let Some(expected) = expected_bytes {
-        if received != expected {
-            let _ = std::fs::remove_file(&part);
-            return Err(format!(
-                "{file} is incomplete: expected {expected} bytes, got {received}"
-            ));
-        }
-    }
-    let actual = format!("{:x}", hash.finalize());
-    if actual != expected_sha256 {
-        let _ = std::fs::remove_file(&part);
-        return Err(format!("{file} failed checksum verification"));
-    }
-    if dest.exists() {
-        std::fs::remove_file(dest).map_err(|e| format!("replace {file}: {e}"))?;
-    }
-    std::fs::rename(&part, dest).map_err(|e| format!("install {file}: {e}"))?;
-    Ok(received)
+    Ok((destination, SourceOutcome::Done))
 }
+
+/// Single verified streaming download: HTTPS-only with CDN-restricted
+/// redirects, connect / read-idle timeouts, a size-scaled overall timeout
+/// (`download_total_timeout`), exact size when pinned, SHA-256 while
+/// streaming, `.part` staging, `.part` deleted on any error, cancel, or
+/// timeout, and rename to `dest` only after verification passes.
+async fn download_verified(
+    app: &tauri::AppHandle,
+    model_id: &str,
+    url: &str,
+    dest: &Path,
+    expected_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    let file = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download")
+        .to_owned();
+    stage_download(
+        &file,
+        dest,
+        expected_bytes,
+        expected_sha256,
+        download_total_timeout(expected_bytes),
+        cancel,
+        |destination, cancel| async move {
+            download_stream(app, model_id, url, destination, cancel).await
+        },
+    )
+    .await
+}
+
+/// Sidecar marker left after DictFlow verified a model file: a small text
+/// file holding the pinned byte count and SHA-256 (or a `size-only` tag for
+/// a hash-less entry). It lets `download_model` trust an already-verified
+/// file on retry without re-hashing hundreds of MB. A marker that does not
+/// match the current pins exactly is ignored, and `is_downloaded` never
+/// relies on it (it stays size-only).
+fn integrity_marker_path(dest: &Path) -> std::path::PathBuf {
+    dest.with_extension("verified")
+}
+
+/// Expected marker contents for a file pin: `<bytes> <sha256>` when a hash
+/// is pinned, or `<bytes> size-only` when only the size can be verified.
+fn integrity_marker_value(expected_bytes: u64, expected_sha256: Option<&str>) -> String {
+    match expected_sha256 {
+        Some(sha) => format!("{expected_bytes} {sha}"),
+        None => format!("{expected_bytes} size-only"),
+    }
+}
+
+fn has_integrity_marker(dest: &Path, expected_bytes: u64, expected_sha256: Option<&str>) -> bool {
+    std::fs::read_to_string(integrity_marker_path(dest))
+        .map(|v| v.trim() == integrity_marker_value(expected_bytes, expected_sha256))
+        .unwrap_or(false)
+}
+
+fn write_integrity_marker(
+    dest: &Path,
+    expected_bytes: u64,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    std::fs::write(
+        integrity_marker_path(dest),
+        integrity_marker_value(expected_bytes, expected_sha256),
+    )
+    .map_err(|e| format!("write verification marker: {e}"))
+}
+
+/// Whether an existing on-disk model file can be kept instead of fetched
+/// again, given its catalog pin:
+///
+/// - missing, wrong size, zero-byte, or oversized -> refetch;
+/// - exact size + pinned SHA-256: a matching verified marker is enough;
+///   otherwise hash the file (`verify`), and keep it only if the hash matches;
+/// - exact size + `sha256: None`: keep only with our own marker from a
+///   verified download (a foreign same-size file is never trusted).
+///
+/// `verify` is injected so the decision is unit-testable without touching
+/// the disk; `download_model` passes `file_matches` (run on a blocking
+/// thread for large files).
+fn keep_existing_file(
+    path: &Path,
+    expected_bytes: u64,
+    expected_sha256: Option<&str>,
+    verify: impl FnOnce() -> bool,
+) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected_bytes {
+        return false;
+    }
+    if has_integrity_marker(path, expected_bytes, expected_sha256) {
+        return true;
+    }
+    match expected_sha256 {
+        Some(_) => verify(),
+        None => false,
+    }
+}
+
 
 fn extract_runtime(archive: &Path, data_dir: &Path) -> Result<(), String> {
     let target = text_models::runtime_dir(data_dir);
@@ -325,7 +745,7 @@ pub(crate) async fn download_text_model(
                 text_models::S1_URL,
                 &text_models::model_path(&data_dir),
                 Some(text_models::S1_BYTES),
-                text_models::S1_SHA256,
+                Some(text_models::S1_SHA256),
                 &cancel,
             )
             .await?;
@@ -355,7 +775,7 @@ pub(crate) async fn download_text_model(
                     url,
                     &dest,
                     Some(bytes),
-                    sha,
+                    Some(sha),
                     &cancel,
                 )
                 .await?;
@@ -372,7 +792,7 @@ pub(crate) async fn download_text_model(
                 spec.url,
                 &archive,
                 Some(spec.expected_bytes),
-                spec.sha256,
+                Some(spec.sha256),
                 &cancel,
             )
             .await?;
@@ -471,58 +891,67 @@ pub(crate) async fn download_model(
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut downloaded_mb = 0u64;
         for file in &entry.files {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("download cancelled".to_owned());
+            }
             let dest = dir.join(&file.name);
-            if dest.is_file() {
-                downloaded_mb += dest.metadata().map(|m| m.len()).unwrap_or(0) / 1_000_000;
-                continue;
-            }
-            let _ = app.emit(crate::events::DOWNLOAD, format!("downloading {}…", file.name));
-            let resp = reqwest::get(&file.url).await.map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!(
-                    "download failed for {}: HTTP {}",
-                    file.name,
-                    resp.status()
-                ));
-            }
-            // Stream to a `.part` file so an interrupted download never looks
-            // complete; rename only on success.
-            let part = dest.with_extension("part");
-            let mut out = tokio::fs::File::create(&part)
+            // Keep an existing file only when it is verified: exact pinned
+            // size plus a matching SHA-256 when the catalog pins one (a
+            // verified marker from an earlier run short-circuits re-hashing),
+            // or (for a size-only entry) our own integrity marker. Truncated,
+            // oversized, zero-byte, hash-less on-disk, or modified leftovers
+            // are removed and fetched again.
+            let keep = if file.is_complete_at(&dest) {
+                let path = dest.clone();
+                let sha = file.sha256.clone();
+                let bytes = file.expected_bytes;
+                let sha_for_hash = sha.clone();
+                tokio::task::spawn_blocking(move || {
+                    keep_existing_file(&path, bytes, sha.as_deref(), || {
+                        sha_for_hash
+                            .as_deref()
+                            .is_some_and(|expected| file_matches(&path, bytes, expected))
+                    })
+                })
                 .await
-                .map_err(|e| e.to_string())?;
-            let total = resp.content_length();
-            let mut received: u64 = 0;
-            let mut last_emit: u64 = 0;
-            use futures_util::StreamExt as _;
-            use tokio::io::AsyncWriteExt as _;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                if cancel.load(Ordering::Relaxed) {
-                    drop(out);
-                    let _ = std::fs::remove_file(&part);
-                    return Err("download cancelled".to_owned());
-                }
-                let chunk = chunk.map_err(|e| e.to_string())?;
-                out.write_all(&chunk).await.map_err(|e| e.to_string())?;
-                received += chunk.len() as u64;
-                if received - last_emit >= 256 * 1024 {
-                    last_emit = received;
-                    let _ = app.emit(
-                        crate::events::DOWNLOAD_PROGRESS,
-                        DownloadProgress {
-                            model_id: id.clone(),
-                            file: file.name.clone(),
-                            received,
-                            total,
-                        },
+                .map_err(|e| format!("model verification task failed: {e}"))?
+            } else {
+                false
+            };
+            if keep {
+                // Backfill a marker for files verified before markers existed
+                // so a later retry does not hash them again.
+                if !has_integrity_marker(&dest, file.expected_bytes, file.sha256.as_deref()) {
+                    let _ = write_integrity_marker(
+                        &dest,
+                        file.expected_bytes,
+                        file.sha256.as_deref(),
                     );
                 }
+                downloaded_mb += file.expected_bytes / 1_000_000;
+                continue;
             }
-            out.flush().await.map_err(|e| e.to_string())?;
-            drop(out);
-            std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
+            if dest.exists() {
+                std::fs::remove_file(&dest)
+                    .map_err(|e| format!("remove invalid {}: {e}", file.name))?;
+            }
+            let _ = std::fs::remove_file(integrity_marker_path(&dest));
+            let _ = app.emit(crate::events::DOWNLOAD, format!("downloading {}…", file.name));
+            let received = download_verified(
+                &app,
+                &id,
+                &file.url,
+                &dest,
+                Some(file.expected_bytes),
+                file.sha256.as_deref(),
+                &cancel,
+            )
+            .await?;
+            write_integrity_marker(&dest, file.expected_bytes, file.sha256.as_deref())?;
             downloaded_mb += received / 1_000_000;
+        }
+        if !entry.is_downloaded(&data_dir) {
+            return Err(format!("{} failed verification", entry.name));
         }
         Ok::<u64, String>(downloaded_mb)
     }
@@ -1305,4 +1734,524 @@ pub(crate) fn delete_model(
         s.save_settings();
     }
     Ok(format!("deleted {}", entry.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn stream_verify_accepts_exact_size_and_hash_across_chunks() {
+        let mut v = StreamVerify::new(Some(3));
+        v.push(b"a").unwrap();
+        v.push(b"bc").unwrap();
+        assert_eq!(v.finish(Some(ABC_SHA256)), Ok(3));
+    }
+
+    #[test]
+    fn stream_verify_hashes_nothing_beyond_expected_size() {
+        // The catalog size is an exact count: one byte more must be rejected
+        // on that chunk, with no slack.
+        let mut v = StreamVerify::new(Some(3));
+        v.push(b"ab").unwrap();
+        assert_eq!(
+            v.push(b"cd"),
+            Err(VerifyError::Overflow { expected: 3, got: 4 })
+        );
+        // The rejected chunk was not counted or hashed.
+        assert_eq!(v.received, 2);
+        assert_eq!(
+            v.finish(Some(ABC_SHA256)),
+            Err(VerifyError::Incomplete { expected: 3, got: 2 })
+        );
+    }
+
+    #[test]
+    fn stream_verify_rejects_incomplete_stream() {
+        let mut v = StreamVerify::new(Some(3));
+        v.push(b"ab").unwrap();
+        assert_eq!(
+            v.finish(Some(ABC_SHA256)),
+            Err(VerifyError::Incomplete { expected: 3, got: 2 })
+        );
+    }
+
+    #[test]
+    fn stream_verify_rejects_empty_stream_when_size_pinned() {
+        let v = StreamVerify::new(Some(3));
+        assert_eq!(
+            v.finish(None),
+            Err(VerifyError::Incomplete { expected: 3, got: 0 })
+        );
+    }
+
+    #[test]
+    fn stream_verify_rejects_wrong_sha256_at_right_size() {
+        let mut v = StreamVerify::new(Some(3));
+        v.push(b"abd").unwrap();
+        assert_eq!(v.finish(Some(ABC_SHA256)), Err(VerifyError::ChecksumMismatch));
+    }
+
+    #[test]
+    fn stream_verify_size_only_accepts_without_hash() {
+        let mut v = StreamVerify::new(Some(3));
+        v.push(b"xyz").unwrap();
+        assert_eq!(v.finish(None), Ok(3));
+    }
+
+    #[test]
+    fn stream_verify_unknown_size_still_checks_hash() {
+        let mut v = StreamVerify::new(None);
+        v.push(b"abc").unwrap();
+        assert_eq!(v.finish(Some(ABC_SHA256)), Ok(3));
+
+        let mut bad = StreamVerify::new(None);
+        bad.push(b"abd").unwrap();
+        assert_eq!(bad.finish(Some(ABC_SHA256)), Err(VerifyError::ChecksumMismatch));
+    }
+
+    #[test]
+    fn stream_verify_unknown_size_and_no_hash_counts_bytes() {
+        let mut v = StreamVerify::new(None);
+        v.push(b"12345").unwrap();
+        assert_eq!(v.finish(None), Ok(5));
+    }
+
+    #[test]
+    fn redirect_policy_allows_only_upstream_cdn_over_https() {
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+
+        // HuggingFace: same host, api cache, and the LFS CDN families.
+        assert!(redirect_allowed(
+            "huggingface.co",
+            &url("https://huggingface.co/api/resolve-cache/models/a/b/rev/tokens.txt")
+        ));
+        assert!(redirect_allowed(
+            "huggingface.co",
+            &url("https://us.aws.cdn.hf.co/xet-bridge-us/abc/file")
+        ));
+        assert!(redirect_allowed(
+            "huggingface.co",
+            &url("https://cdn-lfs.huggingface.co/repos/abc/file")
+        ));
+
+        // GitHub release assets move to the *githubusercontent.com CDN.
+        assert!(redirect_allowed(
+            "github.com",
+            &url("https://release-assets.githubusercontent.com/github-production-release-asset/1/2")
+        ));
+
+        // Never HTTPS → HTTP, never another host, never a look-alike suffix.
+        assert!(!redirect_allowed(
+            "huggingface.co",
+            &url("http://us.aws.cdn.hf.co/file")
+        ));
+        assert!(!redirect_allowed(
+            "huggingface.co",
+            &url("https://evil.example/file")
+        ));
+        assert!(!redirect_allowed(
+            "huggingface.co",
+            &url("https://hf.co.evil.example/file")
+        ));
+        assert!(!redirect_allowed(
+            "huggingface.co",
+            &url("https://not-hf.co/file")
+        ));
+        assert!(!redirect_allowed(
+            "github.com",
+            &url("https://github.com.evil.example/file")
+        ));
+        assert!(!redirect_allowed(
+            "github.com",
+            &url("https://evil.example/file")
+        ));
+        // GitHub's asset host family is allowed; a look-alike is not.
+        assert!(redirect_allowed(
+            "github.com",
+            &url("https://objects.githubusercontent.com/file")
+        ));
+        assert!(!redirect_allowed(
+            "github.com",
+            &url("https://githubusercontent.com.evil.example/file")
+        ));
+        // A host outside the allow-list gets no cross-host redirect at all.
+        assert!(!redirect_allowed(
+            "example.com",
+            &url("https://cdn.example.com/file")
+        ));
+    }
+
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dictflow-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn integrity_marker_matches_only_the_pinned_size_and_hash() {
+        let dir = temp_test_dir("marker");
+        let dest = dir.join("encoder.int8.onnx");
+        let marker = integrity_marker_path(&dest);
+        assert_eq!(marker, dir.join("encoder.int8.verified"));
+        assert_ne!(marker, dest.with_extension("part"));
+
+        // No marker (e.g. an older or foreign download) is never trusted.
+        std::fs::write(&dest, b"abc").unwrap();
+        assert!(!has_integrity_marker(&dest, 3, Some(ABC_SHA256)));
+
+        write_integrity_marker(&dest, 3, Some(ABC_SHA256)).unwrap();
+        assert!(has_integrity_marker(&dest, 3, Some(ABC_SHA256)));
+        // A stale marker from an older byte pin or hash does not match.
+        assert!(!has_integrity_marker(&dest, 4, Some(ABC_SHA256)));
+        assert!(!has_integrity_marker(&dest, 3, Some("bad")));
+
+        // Size-only (hash-less) entries use their own marker tag.
+        write_integrity_marker(&dest, 3, None).unwrap();
+        assert!(has_integrity_marker(&dest, 3, None));
+        assert!(!has_integrity_marker(&dest, 3, Some(ABC_SHA256)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_existing_file_uses_marker_before_hashing() {
+        let dir = temp_test_dir("keep-marker");
+        let dest = dir.join("encoder.onnx");
+        std::fs::write(&dest, b"abc").unwrap();
+        write_integrity_marker(&dest, 3, Some(ABC_SHA256)).unwrap();
+        let mut hashed = false;
+        assert!(keep_existing_file(&dest, 3, Some(ABC_SHA256), || {
+            hashed = true;
+            false
+        }));
+        assert!(!hashed, "a matching verified marker must short-circuit hashing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_existing_file_hashes_without_marker() {
+        let dir = temp_test_dir("keep-hash");
+        let dest = dir.join("encoder.onnx");
+        std::fs::write(&dest, b"abc").unwrap();
+
+        // Exact size, no marker, pinned hash: ask the hash check and trust it.
+        assert!(keep_existing_file(&dest, 3, Some(ABC_SHA256), || true));
+        assert!(!keep_existing_file(&dest, 3, Some(ABC_SHA256), || false));
+        // Hash mismatch is not rescued by a stale marker either.
+        write_integrity_marker(&dest, 3, Some("bad")).unwrap();
+        assert!(!keep_existing_file(&dest, 3, Some(ABC_SHA256), || false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_existing_file_rejects_bad_sizes_and_hashless_foreign_files() {
+        let dir = temp_test_dir("keep-size");
+        let dest = dir.join("encoder.onnx");
+        let never = || panic!("verify must not run for a wrong-size or hash-less file");
+
+        // Missing.
+        assert!(!keep_existing_file(&dest, 3, Some(ABC_SHA256), never));
+        // Zero-byte and truncated.
+        std::fs::write(&dest, b"").unwrap();
+        assert!(!keep_existing_file(&dest, 3, Some(ABC_SHA256), never));
+        std::fs::write(&dest, b"ab").unwrap();
+        assert!(!keep_existing_file(&dest, 3, Some(ABC_SHA256), never));
+        // Oversized.
+        std::fs::write(&dest, b"abcd").unwrap();
+        assert!(!keep_existing_file(&dest, 3, Some(ABC_SHA256), never));
+        // Exact size but size-only pin with no verified marker: refetch.
+        std::fs::write(&dest, b"abc").unwrap();
+        assert!(!keep_existing_file(&dest, 3, None, never));
+        // With our verified marker a size-only file is kept.
+        write_integrity_marker(&dest, 3, None).unwrap();
+        assert!(keep_existing_file(&dest, 3, None, never));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn total_timeout_scales_with_file_size() {
+        // Unknown size: rely on connect + read-idle timeouts alone.
+        assert_eq!(download_total_timeout(None), None);
+        // Small files get the 15-minute floor.
+        assert_eq!(
+            download_total_timeout(Some(0)),
+            Some(Duration::from_secs(15 * 60))
+        );
+        assert_eq!(
+            download_total_timeout(Some(10 * 1024 * 1024)),
+            Some(Duration::from_secs(15 * 60))
+        );
+        // Default parakeet-v3 encoder (653,312,901 bytes) on a 128 KiB/s floor:
+        // 5 min grace + ceil(653312901 / 131072) = 5 min + 4985 s = 88 min 5 s.
+        // (A fixed 15-minute cap would need ~5.8 Mbps; this allows ~1 Mbps.)
+        let encoder = download_total_timeout(Some(653_312_901)).unwrap();
+        assert_eq!(encoder, Duration::from_secs(5 * 60 + 4985));
+        assert!(encoder > Duration::from_secs(60 * 60));
+        // Exactly at the 128 KiB/s floor a full encoder fits inside the budget.
+        assert!(encoder.as_secs() >= 653_312_901 / DOWNLOAD_SLOW_FLOOR_BYTES_PER_SEC);
+        // Whisper Small and S1-mini also get more than the old fixed 15 min.
+        assert!(download_total_timeout(Some(487_614_201)).unwrap() > Duration::from_secs(60 * 60));
+        assert!(download_total_timeout(Some(text_models::S1_BYTES)).unwrap() > Duration::from_secs(60 * 60));
+        // Monotonic in size up to the hard ceiling.
+        assert!(
+            download_total_timeout(Some(100_000_000))
+                <= download_total_timeout(Some(200_000_000))
+        );
+        assert_eq!(
+            download_total_timeout(Some(500_000_000_000)),
+            Some(DOWNLOAD_MAX_TOTAL_TIMEOUT)
+        );
+        assert_eq!(DOWNLOAD_MAX_TOTAL_TIMEOUT, Duration::from_secs(4 * 60 * 60));
+    }
+
+    #[test]
+    fn timeout_messages_are_readable() {
+        assert_eq!(describe_timeout(Duration::from_secs(45)), "45 s");
+        assert_eq!(describe_timeout(Duration::from_secs(15 * 60)), "15 min");
+        // 5 min grace + 4985 s transfer = 88 min 5 s -> shown as hours+minutes.
+        assert_eq!(describe_timeout(Duration::from_secs(5 * 60 + 4985)), "1 h 28 min");
+        assert_eq!(describe_timeout(Duration::from_secs(2 * 3600)), "2 h");
+        assert_eq!(describe_timeout(Duration::from_secs(4 * 3600 + 90)), "4 h 1 min");
+        assert_eq!(describe_timeout(Duration::from_millis(20)), "20 ms");
+    }
+
+    #[tokio::test]
+    async fn stage_download_commits_verified_file_and_removes_part() {
+        let dir = temp_test_dir("stage-ok");
+        let dest = dir.join("weights.bin");
+        let cancel = AtomicBool::new(false);
+        let got = stage_download(
+            "weights.bin",
+            &dest,
+            Some(3),
+            Some(ABC_SHA256),
+            Some(Duration::from_secs(30)),
+            &cancel,
+            |mut destination, _cancel| async move {
+                destination.write_chunk(b"a").await?;
+                destination.write_chunk(b"bc").await?;
+                Ok((destination, SourceOutcome::Done))
+            },
+        )
+        .await;
+        assert_eq!(got, Ok(3));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        assert!(!dest.with_extension("part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage_download_removes_part_on_cancel() {
+        let dir = temp_test_dir("stage-cancel");
+        let dest = dir.join("weights.bin");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_source = cancel.clone();
+        let got = stage_download(
+            "weights.bin",
+            &dest,
+            Some(3),
+            Some(ABC_SHA256),
+            Some(Duration::from_secs(30)),
+            &cancel,
+            move |mut destination, _cancel| {
+                let cancel = cancel_for_source.clone();
+                async move {
+                    destination.write_chunk(b"ab").await?;
+                    cancel.store(true, Ordering::Relaxed);
+                    Ok((destination, SourceOutcome::Cancelled))
+                }
+            },
+        )
+        .await;
+        assert_eq!(got, Err("download cancelled".to_owned()));
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage_download_removes_part_when_already_cancelled() {
+        // Cancel before the first chunk: no `.part` is left behind either.
+        let dir = temp_test_dir("stage-precancel");
+        let dest = dir.join("weights.bin");
+        let cancel = AtomicBool::new(true);
+        let got = stage_download(
+            "weights.bin",
+            &dest,
+            Some(3),
+            Some(ABC_SHA256),
+            Some(Duration::from_secs(30)),
+            &cancel,
+            |mut destination, _cancel| async move {
+                destination.write_chunk(b"abc").await?;
+                Ok((destination, SourceOutcome::Done))
+            },
+        )
+        .await;
+        assert_eq!(got, Err("download cancelled".to_owned()));
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage_download_removes_part_on_error() {
+        let dir = temp_test_dir("stage-error");
+        let dest = dir.join("weights.bin");
+        let cancel = AtomicBool::new(false);
+        let got = stage_download(
+            "weights.bin",
+            &dest,
+            Some(3),
+            Some(ABC_SHA256),
+            Some(Duration::from_secs(30)),
+            &cancel,
+            |mut destination, _cancel| async move {
+                destination.write_chunk(b"ab").await?;
+                Err("download weights.bin: connection reset".to_owned())
+            },
+        )
+        .await;
+        assert_eq!(got, Err("download weights.bin: connection reset".to_owned()));
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage_download_removes_part_on_timeout() {
+        let dir = temp_test_dir("stage-timeout");
+        let dest = dir.join("weights.bin");
+        let cancel = AtomicBool::new(false);
+        let got = stage_download(
+            "weights.bin",
+            &dest,
+            Some(3),
+            Some(ABC_SHA256),
+            Some(Duration::from_millis(20)),
+            &cancel,
+            |mut destination, _cancel| async move {
+                destination.write_chunk(b"ab").await?;
+                // Simulate a stalled connection that never delivers the rest.
+                std::future::pending::<()>().await;
+                Ok((destination, SourceOutcome::Done))
+            },
+        )
+        .await;
+        let err = got.expect_err("timeout must fail the download");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(err.contains("20 ms"), "unexpected error: {err}");
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage_download_removes_part_on_checksum_and_size_errors() {
+        let dir = temp_test_dir("stage-verify");
+        let dest = dir.join("weights.bin");
+        let cancel = AtomicBool::new(false);
+
+        // Wrong SHA-256 at the right size.
+        let got = stage_download(
+            "weights.bin",
+            &dest,
+            Some(3),
+            Some(ABC_SHA256),
+            None,
+            &cancel,
+            |mut destination, _cancel| async move {
+                destination.write_chunk(b"abd").await?;
+                Ok((destination, SourceOutcome::Done))
+            },
+        )
+        .await;
+        assert_eq!(
+            got,
+            Err("weights.bin failed checksum verification".to_owned())
+        );
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("part").exists());
+
+        // Overflow: one byte past the pinned size.
+        let got = stage_download(
+            "weights.bin",
+            &dest,
+            Some(3),
+            Some(ABC_SHA256),
+            None,
+            &cancel,
+            |mut destination, _cancel| async move {
+                destination.write_chunk(b"abcd").await?;
+                Ok((destination, SourceOutcome::Done))
+            },
+        )
+        .await;
+        assert!(got.unwrap_err().contains("exceeded its pinned size"));
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("part").exists());
+
+        // Under-size: stream ends early.
+        let got = stage_download(
+            "weights.bin",
+            &dest,
+            Some(3),
+            Some(ABC_SHA256),
+            None,
+            &cancel,
+            |mut destination, _cancel| async move {
+                destination.write_chunk(b"ab").await?;
+                Ok((destination, SourceOutcome::Done))
+            },
+        )
+        .await;
+        assert!(got.unwrap_err().contains("incomplete"));
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("part").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage_download_without_total_timeout_relies_on_idle_timeout() {
+        // `download_total_timeout(None) == None`: the stage must still complete
+        // and verify normally when no overall cap is set.
+        let dir = temp_test_dir("stage-no-cap");
+        let dest = dir.join("weights.bin");
+        let cancel = AtomicBool::new(false);
+        assert_eq!(download_total_timeout(None), None);
+        let got = stage_download(
+            "weights.bin",
+            &dest,
+            Some(3),
+            Some(ABC_SHA256),
+            None,
+            &cancel,
+            |mut destination, _cancel| async move {
+                destination.write_chunk(b"abc").await?;
+                Ok((destination, SourceOutcome::Done))
+            },
+        )
+        .await;
+        assert_eq!(got, Ok(3));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_client_rejects_plain_http_urls() {
+        assert!(download_client("http://huggingface.co/a/b").is_err());
+        assert!(download_client("not a url").is_err());
+        assert!(download_client("https://huggingface.co/a/b").is_ok());
+    }
 }
