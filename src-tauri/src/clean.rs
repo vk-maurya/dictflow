@@ -10,10 +10,16 @@
 //!   *carried* onto the previous surviving token.
 //! - `clean.rs` is the single owner of conversational repairs. Word
 //!   replacements (`X actually Y`, `X I mean Y` -> `Y`) need a non-pronoun,
-//!   non-function-word X and a non-idiom Y; edit episodes (`no / sorry / wait /
-//!   oops`, and comma-set-off `I mean`) need a repeated anchor (`last repeated
-//!   word before the cue`) before anything is deleted, so the default is a
-//!   no-op rather than a wrong deletion. `format::apply_backtrack` only drops
+//!   non-function-word X and a non-idiom Y; the ambiguous `actually` cue also
+//!   requires X and Y to be the same kind of token (numbers, names, colours,
+//!   object pronouns, or a determiner-led replacement), so the ordinary adverb
+//!   after a noun (`engine actually works`) is left alone. Edit episodes (`no /
+//!   sorry / wait / oops`, and comma-set-off `I mean`) need a repeated anchor
+//!   (`last repeated word before the cue`) before anything is deleted, so the
+//!   default is a no-op rather than a wrong deletion. Existing punctuation on
+//!   the token before a deleted range (a sentence break, an opening bracket) is
+//!   preserved, and sentence-start capitalisation is decided before the join
+//!   rewrites that token's trailing text. `format::apply_backtrack` only drops
 //!   whole `scratch that` / `never mind` clauses; `repair` (called by
 //!   `engine::rules_preprocess`) and `clean` share `drop_repairs`.
 //! - `destutter` protects number words / year pairs and protects emphasis
@@ -57,16 +63,38 @@ pub(crate) const PRONOUNS: &[&str] = &["i", "we", "they", "he", "she", "it", "yo
 const CUE_PREV_KEEP: &[&str] = &[
     "am", "is", "are", "was", "were", "be", "been", "being", "has", "do", "does", "did",
     "can", "could", "will", "would", "shall", "should", "may", "might", "must", "not",
-    "to", "of", "and", "or", "but", "if", "that", "which", "who", "as", "than", "so",
-    "very", "just", "also", "still", "always", "never", "often", "usually",
+    "to", "of", "and", "or", "but", "if", "that", "which", "who", "what", "how", "where",
+    "when", "why", "as", "than", "so", "very", "just", "also", "still", "always", "never",
+    "often", "usually",
 ];
 
 /// Replacement words that make the cue idiomatic (`so I mean it`,
 /// `I mean that`) rather than a correction; a word-replacement repair leaves
-/// these untouched instead of guessing.
+/// these untouched instead of guessing. Copulas cover the common
+/// `what I mean is ...` / `... I mean is ...` clause.
 const CUE_NEXT_KEEP: &[&str] = &[
     "it", "its", "it's", "this", "that", "that's", "these", "those", "so", "yes", "no",
     "what", "which", "when", "where", "who", "why", "how", "really", "well", "like",
+    "am", "is", "are", "was", "were", "be", "been", "being",
+];
+
+/// Colour words. A swap between two colours (`blue actually red`) is a
+/// same-kind correction even though neither word is a number or capitalised.
+const COLOR_WORDS: &[&str] = &[
+    "red", "blue", "green", "yellow", "orange", "purple", "pink", "black", "white",
+    "brown", "grey", "gray", "violet", "indigo", "cyan", "magenta", "silver", "gold",
+    "beige", "maroon", "navy", "teal", "turquoise", "lavender", "coral", "olive",
+];
+
+/// Object pronouns. They are deliberately not in `PRONOUNS` (the subject
+/// pronoun guard), but `to me actually him` is a same-kind correction.
+const OBJECT_PRONOUNS: &[&str] = &["me", "him", "her", "us", "them"];
+
+/// Determiners that open a noun phrase; a replacement word introduced by one
+/// (`I want the blue I mean the red`, `actually the red`) is a real correction.
+const DETERMINERS: &[&str] = &[
+    "the", "a", "an", "this", "that", "these", "those", "my", "your", "his", "her", "its",
+    "our", "their", "some", "any", "every", "each", "no", "another", "one",
 ];
 
 /// A lone `sorry` only restarts when the repair opens with a preposition.
@@ -219,36 +247,87 @@ fn carried_trailing(trailing: &str) -> String {
     }
 }
 
+/// True when `trailing` holds more than a bare word separator (punctuation,
+/// a newline, or the synthetic token's leading text such as `"("`). Such text
+/// must survive a repair that deletes the tokens after it.
+fn has_punctuation(trailing: &str) -> bool {
+    trailing.chars().any(|c| !c.is_whitespace())
+}
+
 /// Drop self-corrections (edit episodes). Deletes a contiguous range by
 /// carrying the range's final trailing onto the token that precedes it.
 /// A range that starts at token 0 has no predecessor; if the replaced word was
 /// capitalized (sentence start), the replacement keeps that capitalization.
 /// A cue preceded by a sentence break (`at 5. Actually, 3.`) opens a new
 /// sentence rather than replacing a word of the previous one.
+///
+/// When the token before the range already carries punctuation (a sentence
+/// stop like `"5. "`, or an opening bracket/quote stored on the synthetic
+/// leading token for `"(blue actually red)"`), that punctuation is part of the
+/// surviving text and is kept alongside the range's trailing text; otherwise
+/// the join would lose `". "` and skip sentence-start capitalisation.
 fn drop_repairs(mut toks: Vec<Token>) -> Vec<Token> {
     let mut i = 0;
     while i < toks.len() {
-        let Some((a, b)) = repair_at(&toks, i) else {
+        let Some(rep) = repair_at(&toks, i) else {
             i += 1;
             continue;
         };
+        let (a, b) = (rep.a, rep.b);
         if b < toks.len() && a <= b {
-            let trailing = carried_trailing(&toks[b].trailing);
-            let lead_upper = a == 0
+            let range_trailing = carried_trailing(&toks[b].trailing);
+            // Token 0 is the synthetic leading token when the text opens with
+            // non-word characters (`(`, `"`, `--`); it is never a repair token,
+            // so a repair starting at index 1 (`(blue actually red)`) joins
+            // after that leading text instead of overwriting it.
+            let synthetic_lead = a == 1 && toks.first().is_some_and(|t| t.word.is_empty());
+            let lead_upper = (a == 0 || synthetic_lead)
                 && toks[a]
                     .word
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_uppercase());
+            // Sentence start is decided from the *original* punctuation of the
+            // preceding token, before the join rewrites it.
+            let prev_trailing = a.checked_sub(1).map(|p| toks[p].trailing.as_str());
+            let sentence_start = prev_trailing.is_some_and(ends_sentence) || lead_upper;
+
+            let merged = match prev_trailing {
+                // Keep existing punctuation on the surviving token rather than
+                // replacing it with the deleted range's trailing text:
+                // - a sentence stop (`at 5. Tuesday actually Wednesday.`) must
+                //   survive so the next word is capitalised;
+                // - a word replacement's leading comma/bracket is prior text;
+                // - the synthetic leading token is the document's opening text.
+                // For edit episodes (`the, no sorry, the park`) the comma after
+                // the anchor is part of the deleted episode, so only a sentence
+                // stop or synthetic leading text is kept.
+                Some(t)
+                    if has_punctuation(t)
+                        && (ends_sentence(t) || rep.word_replacement || synthetic_lead) =>
+                {
+                    let mut base = t.trim_end().to_owned();
+                    // An opening bracket/quote (e.g. the synthetic leading token
+                    // for `"(blue actually red)"`) joins the replacement with no
+                    // space; a closing quote after punctuation (`." `) does not.
+                    let opens = !ends_sentence(&base)
+                        && base
+                            .chars()
+                            .last()
+                            .is_some_and(|c| matches!(c, '(' | '[' | '{' | '"' | '\'' | '“' | '‘'));
+                    let rt = range_trailing.trim_start();
+                    if !opens {
+                        base.push(' ');
+                    }
+                    base.push_str(rt);
+                    base
+                }
+                _ => range_trailing,
+            };
             if a > 0 {
-                toks[a - 1].trailing = trailing;
+                toks[a - 1].trailing = merged;
             }
             toks.drain(a..=b);
-            let sentence_start = if a == 0 {
-                lead_upper
-            } else {
-                ends_sentence(&toks[a - 1].trailing)
-            };
             if sentence_start {
                 if let Some(tok) = toks.get_mut(a) {
                     if !tok.word.is_empty() {
@@ -266,16 +345,124 @@ fn drop_repairs(mut toks: Vec<Token>) -> Vec<Token> {
     toks
 }
 
+/// An inclusive token range to delete, plus how the join should treat the
+/// punctuation on the token before the range.
+#[derive(Clone, Copy, Debug)]
+struct RepairRange {
+    a: usize,
+    b: usize,
+    /// True for word replacements (`X actually Y`, `X I mean Y`); false for
+    /// edit episodes (`no / sorry / wait / oops`, anchored `I mean,`).
+    word_replacement: bool,
+}
+
+fn is_capitalised(toks: &[Token], idx: usize) -> bool {
+    toks[idx]
+        .word
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_uppercase())
+}
+
+/// A word that can stand on either side of a word-replacement cue: non-empty
+/// content, not a pronoun/guard word and not a cue word itself.
+fn is_repair_candidate(toks: &[Token], idx: usize) -> bool {
+    let w = lower(&toks[idx].word);
+    !w.is_empty()
+        && !PRONOUNS.contains(&w.as_str())
+        && !CUE_PREV_KEEP.contains(&w.as_str())
+        && !CUE_NEXT_KEEP.contains(&w.as_str())
+        && !matches!(
+            w.as_str(),
+            "actually" | "mean" | "sorry" | "wait" | "oops" | "no"
+        )
+}
+
+/// True when `Y` opens a fresh noun/number phrase: a number or determiner
+/// itself (`I want the blue I mean the red`, `at 5 actually 3`), or a word
+/// preceded by a determiner/number (`actually the red`, `actually 3 chips`).
+/// A bare lowercase verb after a noun (`engine actually works`) does not.
+fn starts_content_phrase(toks: &[Token], y: usize) -> bool {
+    let w = lower(&toks[y].word);
+    if is_number_like(&w) || DETERMINERS.contains(&w.as_str()) {
+        return true;
+    }
+    if y > 0 {
+        let before = lower(&toks[y - 1].word);
+        if DETERMINERS.contains(&before.as_str()) || is_number_like(&before) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Same-kind guard for word replacements: `X` and `Y` must be the same kind of
+/// content word (numbers, capitalised names, colours, object pronouns), or `Y`
+/// must open a fresh determiner/number phrase. This keeps the ordinary adverb
+/// reading after a noun (`the new engine actually works`, `the plan actually
+/// helps`) from deleting a content word, while still pruning real corrections
+/// (`at 5 actually 3`, `blue actually red`, `me actually him`,
+/// `Sam actually Sarah`, `the 3 actually 5 chips`).
+fn operands_compatible(toks: &[Token], x: usize, y: usize) -> bool {
+    if !is_repair_candidate(toks, x) || !is_repair_candidate(toks, y) {
+        return false;
+    }
+    let wx = lower(&toks[x].word);
+    let wy = lower(&toks[y].word);
+    let x_cap = is_capitalised(toks, x);
+    let y_cap = is_capitalised(toks, y);
+    if (is_number_like(&wx) || x_cap) && (is_number_like(&wy) || y_cap) {
+        return true;
+    }
+    if COLOR_WORDS.contains(&wx.as_str()) && COLOR_WORDS.contains(&wy.as_str()) {
+        return true;
+    }
+    let x_obj = OBJECT_PRONOUNS.contains(&wx.as_str());
+    let y_obj = OBJECT_PRONOUNS.contains(&wy.as_str());
+    if (x_obj && y_obj) || (x_obj && y_cap) || (x_cap && y_obj) {
+        return true;
+    }
+    starts_content_phrase(toks, y)
+}
+
+/// If the word after the cue is a preposition followed by a number, name or
+/// colour (`actually at 3`, `actually in Delhi`), the replacement phrase starts
+/// at that head word and the preposition is deleted with the cue.
+fn preposition_tail(toks: &[Token], cue_end: usize) -> Option<usize> {
+    let w = lower(&toks[cue_end].word);
+    if !PREPOSITIONS.contains(&w.as_str()) {
+        return None;
+    }
+    let head = cue_end + 1;
+    let hw = lower(&toks.get(head)?.word);
+    if is_number_like(&hw) || is_capitalised(toks, head) || COLOR_WORDS.contains(&hw.as_str()) {
+        Some(head)
+    } else {
+        None
+    }
+}
+
 /// Word replacement `X <cue> Y` -> `Y`. Returns `None` when the cue is an
 /// adverb/idiom (`so I mean it`, `This is actually good`, `It actually works`,
-/// `can you send it to me actually him`) or at the start of the sentence
-/// (`Actually I think ...`, `I mean it`). Pronoun and function-word guards
-/// apply to both cues, so `we I mean they should go` is left alone.
-fn word_replacement(toks: &[Token], i: usize, cue_end: usize) -> Option<(usize, usize)> {
+/// `what I mean is`, `you know what I mean though`) or at the start of the
+/// sentence (`Actually I think ...`, `I mean it`). Pronoun and function-word
+/// guards apply to both cues, so `we I mean they should go` is left alone.
+///
+/// `same_kind` is set for `actually`, which is ambiguous between a repair
+/// (`5 actually 3`) and the ordinary adverb after a noun (`engine actually
+/// works`): there `X` and `Y` must be the same kind of token. `I mean` is
+/// unambiguously a repair cue, so it keeps the broader word-replacement rule.
+fn word_replacement(
+    toks: &[Token],
+    i: usize,
+    cue_end: usize,
+    same_kind: bool,
+) -> Option<RepairRange> {
     if i == 0 || cue_end >= toks.len() || ends_sentence(&toks[i - 1].trailing) {
         return None;
     }
-    let prev = lower(&toks[i - 1].word);
+    let x = i - 1;
+    let prev = lower(&toks[x].word);
     let next = lower(&toks[cue_end].word);
     if PRONOUNS.contains(&prev.as_str())
         || PRONOUNS.contains(&next.as_str())
@@ -284,14 +471,27 @@ fn word_replacement(toks: &[Token], i: usize, cue_end: usize) -> Option<(usize, 
     {
         return None;
     }
-    // Delete the replaced word plus the cue tokens; the replacement word (at
-    // `cue_end`) survives with its own trailing punctuation.
-    Some((i - 1, cue_end - 1))
+    // `X actually at Y` replaces X with the phrase headed at Y (the preposition
+    // goes too); otherwise the replacement is the single word at `cue_end`.
+    let (y, last_deleted) = match preposition_tail(toks, cue_end) {
+        Some(head) => (head, cue_end),
+        None => (cue_end, cue_end - 1),
+    };
+    if same_kind && !operands_compatible(toks, x, y) {
+        return None;
+    }
+    // Delete the replaced word plus the cue tokens; the replacement word
+    // survives with its own trailing punctuation.
+    Some(RepairRange {
+        a: x,
+        b: last_deleted,
+        word_replacement: true,
+    })
 }
 
 /// Decide whether a repair/edit episode starts at `i`; returns the inclusive
 /// token range to delete, or `None` to leave everything untouched.
-fn repair_at(toks: &[Token], i: usize) -> Option<(usize, usize)> {
+fn repair_at(toks: &[Token], i: usize) -> Option<RepairRange> {
     let w = lower(&toks[i].word);
     if w.is_empty() {
         return None;
@@ -306,13 +506,13 @@ fn repair_at(toks: &[Token], i: usize) -> Option<(usize, usize)> {
     match w.as_str() {
         // `X actually Y` -> `Y` (unless X is a pronoun/function word or Y is an
         // idiom tail). This is the floor from the old `format.rs`.
-        "actually" => word_replacement(toks, i, cue_end),
+        "actually" => word_replacement(toks, i, cue_end, true),
         // `no` only acts when comma-set-off and anchored by a repeat.
         "no" => {
             if !toks[i].trailing.starts_with(',') {
                 return None;
             }
-            anchor_repair(toks, i, cue_end)
+            anchor_repair(toks, i, cue_end).map(episode)
         }
         // `i mean`: comma-set-off + repeated anchor first (an edit episode);
         // otherwise the word replacement `X I mean Y` -> `Y`.
@@ -322,14 +522,14 @@ fn repair_at(toks: &[Token], i: usize) -> Option<(usize, usize)> {
             }
             if toks[i + 1].trailing.starts_with(',') {
                 if let Some(r) = anchor_repair(toks, i, cue_end) {
-                    return Some(r);
+                    return Some(episode(r));
                 }
             }
-            word_replacement(toks, i, cue_end)
+            word_replacement(toks, i, cue_end, false)
         }
         "sorry" | "wait" | "oops" => {
             if let Some(r) = anchor_repair(toks, i, cue_end) {
-                return Some(r);
+                return Some(episode(r));
             }
             // A lone `sorry` may restart only when the repair opens with a
             // preposition; otherwise prefer the no-op.
@@ -338,11 +538,26 @@ fn repair_at(toks: &[Token], i: usize) -> Option<(usize, usize)> {
                     .get(cue_end)
                     .is_some_and(|t| PREPOSITIONS.contains(&lower(&t.word).as_str()))
             {
-                return Some((i, cue_end - 1));
+                return Some(RepairRange {
+                    a: i,
+                    b: cue_end - 1,
+                    word_replacement: false,
+                });
             }
             None
         }
         _ => None,
+    }
+}
+
+/// Wrap an anchor repair as an edit episode (its range may keep the anchor's
+/// trailing comma, which belongs to the deleted episode, unless a sentence
+/// stop precedes it).
+fn episode((a, b): (usize, usize)) -> RepairRange {
+    RepairRange {
+        a,
+        b,
+        word_replacement: false,
     }
 }
 
@@ -515,6 +730,120 @@ mod tests {
         assert_eq!(clean("I actually enjoyed it", "en"), "I actually enjoyed it");
     }
 
+    /// MUST-HAVE review fix: a repair that starts a new sentence must keep the
+    /// sentence break on the preceding token, and an opening bracket/quote on
+    /// the synthetic leading token must survive.
+    #[test]
+    fn repair_preserves_punctuation_before_deleted_range() {
+        assert_eq!(
+            clean("the meeting is at 5. Tuesday actually Wednesday.", "en"),
+            "the meeting is at 5. Wednesday."
+        );
+        assert_eq!(clean("(blue actually red)", "en"), "(red)");
+        // The word replacement at the start of a new sentence keeps the break
+        // and capitalises the replacement.
+        assert_eq!(
+            clean("the meeting is at 5. Tuesday I mean Wednesday.", "en"),
+            "the meeting is at 5. Wednesday."
+        );
+        // Same protection for the "I mean" cue and for a leading quote.
+        assert_eq!(
+            clean("(Blue I mean red)", "en"),
+            "(Red)"
+        );
+        assert_eq!(clean("\"blue I mean red\"", "en"), "\"red\"");
+        assert_eq!(clean("(blue I mean red)", "en"), "(red)");
+        assert_eq!(
+            clean("He said: \"blue actually red\"", "en"),
+            "He said: \"red\""
+        );
+        // Chained repairs keep the opening bracket and the sentence break.
+        assert_eq!(
+            clean("(blue I mean red I mean green)", "en"),
+            "(green)"
+        );
+        assert_eq!(
+            clean("the meeting is at 5. Tuesday actually Wednesday actually Thursday.", "en"),
+            "the meeting is at 5. Thursday."
+        );
+        assert_eq!(
+            clean("the meeting is at 5. Tuesday actually Wednesday works.", "en"),
+            "the meeting is at 5. Wednesday works."
+        );
+        // A new sentence after an edit episode that starts at the anchor.
+        assert_eq!(
+            clean("we went to the park. Tuesday I mean Wednesday.", "en"),
+            "we went to the park. Wednesday."
+        );
+    }
+
+    /// SHOULD-HAVE review fix: wh-words before the cue and copulas after it are
+    /// ordinary clauses, not word replacements.
+    #[test]
+    fn cue_guards_keep_wh_clauses_and_copulas() {
+        assert_eq!(
+            clean("So what I mean is we should wait", "en"),
+            "So what I mean is we should wait"
+        );
+        assert_eq!(
+            clean("you know what I mean though", "en"),
+            "you know what I mean though"
+        );
+        // `what actually ...` and `actually is ...` are not replacements either.
+        assert_eq!(
+            clean("what actually happened here", "en"),
+            "what actually happened here"
+        );
+        assert_eq!(
+            clean("the plan actually is fine", "en"),
+            "the plan actually is fine"
+        );
+        assert_eq!(clean("how I mean why it works", "en"), "how I mean why it works");
+    }
+
+    /// SHOULD-HAVE review fix: the `actually` rule must not delete a verb after
+    /// a noun (`engine actually works`, `plan actually works`, `medicine
+    /// actually helped`). Real same-kind corrections still apply.
+    #[test]
+    fn actually_rule_keeps_adverb_after_noun() {
+        assert_eq!(
+            clean("the new engine actually works", "en"),
+            "the new engine actually works"
+        );
+        assert_eq!(clean("the plan actually works", "en"), "the plan actually works");
+        assert_eq!(
+            clean("the medicine actually helped", "en"),
+            "the medicine actually helped"
+        );
+        // Numbers, names, colours, object pronouns and determiner-led
+        // replacements are still word replacements.
+        assert_eq!(clean("the meeting is at 5 actually 3", "en"), "the meeting is at 3");
+        assert_eq!(clean("send it to Sam actually Sarah", "en"), "send it to Sarah");
+        assert_eq!(clean("the shirt is blue actually red", "en"), "the shirt is red");
+        assert_eq!(
+            clean("can you send it to me actually him", "en"),
+            "can you send it to him"
+        );
+        assert_eq!(
+            clean("I want the blue actually the red", "en"),
+            "I want the red"
+        );
+        assert_eq!(
+            clean("the meeting is at 5 actually at 3", "en"),
+            "the meeting is at 3"
+        );
+        // `I mean` is not ambiguous with an adverb, so plain word swaps keep
+        // working (`the engine I mean the motor works`); `what I mean` stays.
+        assert_eq!(
+            clean("the engine I mean the motor works", "en"),
+            "the motor works"
+        );
+        assert_eq!(
+            clean("you know what I mean though", "en"),
+            "you know what I mean though"
+        );
+    }
+
     /// Golden cases for conversational repairs. Pinned here because
     /// `clean.rs` is the single owner of repairs; `format.rs` no longer
     /// rewrites "actually" / "I mean" before cleanup runs. Expected output is
@@ -602,6 +931,10 @@ mod tests {
             "I live in Delhi no sorry I live in Ahmedabad",
             "the meeting is at 5. Actually, 3.",
             "blue I mean red I mean green",
+            "the meeting is at 5. Tuesday actually Wednesday.",
+            "(blue actually red)",
+            "So what I mean is we should wait",
+            "the new engine actually works",
         ] {
             let once = repair(input, "en");
             assert_eq!(once, clean(input, "en"), "repair vs clean for {input:?}");
