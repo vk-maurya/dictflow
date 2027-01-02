@@ -48,11 +48,10 @@ mod text;
 mod text_models;
 mod tray;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use tauri::{Emitter, Manager, State};
+use tauri::{Manager, State};
 use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState};
 
 use crate::audio::{get_audio_devices, test_microphone};
@@ -63,21 +62,12 @@ use crate::perm::{get_permissions, request_permission};
 use crate::state::AppState;
 use crate::sys::{open_accessibility_settings, open_input_monitoring_settings, open_mic_settings};
 
-/// Start a hotkey-owned take and announce it to the UI. Shared by the toggle,
-/// double-tap and hold starts.
-fn start_hotkey_recording(app: &tauri::AppHandle) {
-    let st: State<'_, Mutex<AppState>> = app.state();
-    let mut guard = st.lock().unwrap();
-    let preferred = guard.settings.audio_device.clone();
-    match crate::audio::start_recording(&mut guard) {
-        Ok(choice) => {
-            guard.hotkey_owned = true;
-            drop(guard);
-            crate::dictation::emit_device_fallback(app, preferred.as_deref(), &choice);
-            let _ = app.emit(crate::events::RECORDING, true);
-            crate::dictation::spawn_record_ticker(app.clone());
-        }
-        Err(e) => log::error!("hotkey record failed: {e:#}"),
+/// Talk-key start edge: one `start_take` for toggle, double-tap, and hold.
+fn start_hotkey_take(app: &tauri::AppHandle) {
+    use crate::dictation::{start_take, TakeSource};
+    let state = app.state::<Mutex<AppState>>();
+    if let Err(e) = start_take(app, state.inner(), TakeSource::Hotkey) {
+        log::error!("hotkey record failed: {e:#}");
     }
 }
 
@@ -186,24 +176,7 @@ pub fn run() {
             let _ = std::fs::create_dir_all(data_dir.join("models"));
             let _ = std::fs::create_dir_all(data_dir.join("bin"));
 
-            let transcriber = crate::engine::Transcriber::spawn(data_dir.clone());
-            let mut st = crate::state::AppState {
-                recording: false,
-                transcribing: false,
-                hotkey_owned: false,
-                active: None,
-                settings: crate::settings::Settings::default(),
-                history: Vec::new(),
-                stats: crate::stats::UsageStats::default(),
-                downloading: HashMap::new(),
-                utility_shortcuts: Vec::new(),
-                refine_busy: std::sync::atomic::AtomicBool::new(false),
-                refining: false,
-                data_dir,
-                transcriber,
-                s1_runtime: crate::s1_runtime::S1Runtime::new(),
-                paste_target: None,
-            };
+            let mut st = AppState::new(data_dir);
             st.load_settings();
             st.load_history();
             st.stats = crate::stats::UsageStats::load(&st.data_dir);
@@ -272,7 +245,7 @@ pub fn run() {
                                             Err(e) => log::error!("dictation error: {e}"),
                                         }
                                     } else {
-                                        start_hotkey_recording(&hk_app);
+                                        start_hotkey_take(&hk_app);
                                     }
                                 }
                                 "double_tap" => {
@@ -295,7 +268,7 @@ pub fn run() {
                                         if is_double {
                                             // Second tap within 500 ms → start continuous dictation.
                                             last_tap_end = None;
-                                            start_hotkey_recording(&hk_app);
+                                            start_hotkey_take(&hk_app);
                                         }
                                         // else: first tap — wait for possible second tap (handled in Released).
                                     }
@@ -303,7 +276,7 @@ pub fn run() {
                                 _ => {
                                     // "hold" (default): Pressed starts, Released stops.
                                     if !recording {
-                                        start_hotkey_recording(&hk_app);
+                                        start_hotkey_take(&hk_app);
                                     }
                                 }
                             }
@@ -343,16 +316,12 @@ pub fn run() {
                                 guard.recording && guard.hotkey_owned
                             };
                             if owned {
-                                let st: State<'_, Mutex<AppState>> = hk_app.state();
-                                let mut guard = st.lock().unwrap();
-                                match crate::dictation::cancel_recording(&mut guard) {
-                                    Ok(()) => {
-                                        drop(guard);
-                                        let _ = hk_app.emit(crate::events::RECORDING, false);
-                                        log::info!("dictation cancelled (other key pressed)");
-                                    }
-                                    Err(e) => log::error!("dictation cancel failed: {e:#}"),
-                                }
+                                let state = hk_app.state::<Mutex<AppState>>();
+                                crate::dictation::cancel_take(
+                                    &hk_app,
+                                    state.inner(),
+                                    "other key pressed",
+                                );
                             }
                         }
                         crate::hotkey::TalkEdge::Escape => {
@@ -362,16 +331,8 @@ pub fn run() {
                                 rec
                             };
                             if recording {
-                                let st: State<'_, Mutex<AppState>> = hk_app.state();
-                                let mut guard = st.lock().unwrap();
-                                match crate::dictation::cancel_recording(&mut guard) {
-                                    Ok(()) => {
-                                        drop(guard);
-                                        let _ = hk_app.emit(crate::events::RECORDING, false);
-                                        log::info!("dictation cancelled (Esc)");
-                                    }
-                                    Err(e) => log::error!("dictation cancel failed: {e:#}"),
-                                }
+                                let state = hk_app.state::<Mutex<AppState>>();
+                                crate::dictation::cancel_take(&hk_app, state.inner(), "Esc");
                             }
                         }
                     }

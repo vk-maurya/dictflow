@@ -59,6 +59,27 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    /// Fresh idle state for `data_dir`; settings/history load afterwards.
+    pub(crate) fn new(data_dir: PathBuf) -> Self {
+        Self {
+            recording: false,
+            transcribing: false,
+            hotkey_owned: false,
+            active: None,
+            settings: Settings::default(),
+            history: Vec::new(),
+            stats: UsageStats::default(),
+            downloading: HashMap::new(),
+            utility_shortcuts: Vec::new(),
+            refine_busy: AtomicBool::new(false),
+            refining: false,
+            transcriber: Transcriber::spawn(data_dir.clone()),
+            data_dir,
+            s1_runtime: S1Runtime::new(),
+            paste_target: None,
+        }
+    }
+
     pub(crate) fn settings_path(&self) -> PathBuf {
         self.data_dir.join("settings.json")
     }
