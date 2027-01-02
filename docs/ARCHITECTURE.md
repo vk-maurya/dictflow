@@ -65,7 +65,7 @@ count, forced cuts, audio seconds, stop-to-text time, and per-segment STT time.
 
 Selecting text in another app and pressing the refine shortcut (default
 Option+1 / Alt+1) is a separate path: synthetic copy, the text-cleanup model
-already configured under Models, then paste over the selection. It does not
+already configured under AI Models → Text cleanup, then paste over the selection. It does not
 record audio and does not write history.
 
 One saved model serves both paths. Each path has its own switch in
@@ -75,7 +75,7 @@ turn either path on by itself.
 | Key | Purpose | How it behaves |
 |-----|---------|----------------|
 | `llm_backend` | Which cleanup model is available | `off`, `s1_mini`, `local`, `openai_compat`, `openrouter`, or `anthropic`. `off` means neither path can call a model. |
-| `llm_enabled` | Voice-to-text model cleanup | Default `false` ("Polish after every dictation" in Models → Text cleanup). `false` skips the model after dictation. `true` runs it after every dictation. For every backend except S1-mini, Settings → Cleanup values `medium` and `high` also run the model even when this is `false`. S1-mini runs on dictation only when this is `true`. |
+| `llm_enabled` | Voice-to-text model cleanup | Default `false` ("Polish after every dictation" in AI Models → Text cleanup). `false` skips the model after dictation. `true` runs it after every dictation. For every backend except S1-mini, Settings → Cleanup values `medium` and `high` also run the model even when this is `false`. S1-mini runs on dictation only when this is `true`. |
 | `cleanup` | Local voice-to-text rules, no model required | `off` skips them. `light` removes fillers. `full` (default) removes fillers and tidies punctuation. `medium` and `high` do that and also request the model, as above. |
 | `refine_selection_key` | Grammar fix for selected text | Default `Alt+1` (Option+1 on macOS). Runs only when that shortcut is pressed. `Off` disables it. Independent of `llm_enabled`: a model can refine a selection while dictation stays rules-only, and dictation can use the model while this shortcut is `Off`. |
 
@@ -109,7 +109,7 @@ state (`Arc<Mutex<…>>`, `Arc<AtomicBool>`, `mpsc::Sender`).
 ## Frontend (`src/`)
 
 Framework-free TypeScript + Vite: a tiny view router (`renderView`) over
-`Dashboard / Dictate / Models / Setup / History / Dictionary / Insights / Settings`
+`Dashboard / Dictate / History / Dictionary / Insights / AI Models / Setup / Settings`
 plus a first-run onboarding shell. Second window `overlay.html` / `src/overlay.ts`
 is the always-on-top pill. Tauri `invoke` + event listeners, toasts. No state
 library — module-level caches refreshed from commands.

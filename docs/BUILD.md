@@ -67,12 +67,13 @@ All user data (settings, models, history) lives in:
 
 ### macOS permissions
 
-DictFlow needs two macOS permissions (same pair SpeakType uses). The app prompts during onboarding:
+DictFlow needs two macOS permissions. A third, Input Monitoring, is only needed when Fn or Fn + Ctrl is the talk key. The app prompts during onboarding:
 
 | Permission | Why | How to grant |
 |------------|-----|--------------|
 | Microphone | Capture voice | Auto-prompted by CoreAudio on first recording |
-| Accessibility | Fn talk key (session CGEventTap) + paste Cmd+V | Setup → Enable, then toggle **DictFlow** (not Terminal) in System Settings → Privacy & Security → Accessibility |
+| Accessibility | Talk key (session CGEventTap) + paste Cmd+V | Setup → Enable, then toggle **DictFlow** (not Terminal) in System Settings → Privacy & Security → Accessibility |
+| Input Monitoring | Only for the Fn / Fn + Ctrl talk key, so the Globe key does not open the emoji panel | Setup → Enable, then toggle **DictFlow** in System Settings → Privacy & Security → Input Monitoring |
 
 `npm run tauri dev` from a terminal wraps the debug binary as `src-tauri/target/debug/DictFlow.app` before launch. That is required: macOS only lists real `.app` bundles under Accessibility. A raw `dictflow` process is attributed to Terminal / Cursor and never shows up.
 

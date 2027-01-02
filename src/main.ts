@@ -152,11 +152,99 @@ function audioHostId(base: string): string {
   return "custom";
 }
 
+/** Host (and port) from a free-form base URL, or null when it has none. */
+function parseHostParts(raw: string): { host: string; hostname: string } | null {
+  const t = (raw || "").trim();
+  if (!t || t.startsWith("/")) return null;
+  for (const candidate of [t, `https://${t}`]) {
+    try {
+      const u = new URL(candidate);
+      if (u.host) return { host: u.host, hostname: u.hostname };
+    } catch {
+      // try the next candidate
+    }
+  }
+  return null;
+}
+
+/** Loopback / unspecified addresses stay on this computer. */
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return (
+    h === "localhost" ||
+    h === "::1" ||
+    h === "0.0.0.0" ||
+    /^127(?:\.\d{1,3}){3}$/.test(h)
+  );
+}
+
 function audioHostLabel(base: string): string {
   const id = audioHostId(base);
   if (id === "groq") return "Groq";
   if (id === "openai") return "OpenAI";
-  return "Online";
+  return parseHostParts(base)?.host ?? "a custom API host";
+}
+
+const LLM_DEFAULT_BASES: Record<string, string> = {
+  local: "http://127.0.0.1:11434/v1",
+  anthropic: "https://api.anthropic.com",
+  openai_compat: "https://api.openai.com/v1",
+  openrouter: OPENROUTER_BASE,
+};
+
+/** Base URL the cleanup backend calls (mirrors polish::canonical_llm_base / default_base). */
+function cleanupBaseUrl(backend: string, base: string): string {
+  const b = (base || "").trim();
+  if (backend === "openrouter" || b.toLowerCase().includes("openrouter.ai")) return OPENROUTER_BASE;
+  return b.replace(/\/+$/, "") || LLM_DEFAULT_BASES[backend] || "";
+}
+
+/** Remote host that text cleanup can send text to, or null when cleanup stays local/off. */
+function remoteCleanupHost(): string | null {
+  const be = (settings?.llm_backend ?? "").trim();
+  // "off" and "s1_mini" never leave the computer; S1-mini listens on loopback only.
+  if (be === "" || be === "off" || be === "s1_mini") return null;
+  const parts = parseHostParts(cleanupBaseUrl(be, settings?.llm_api_base ?? ""));
+  if (!parts) return "a custom API host";
+  // The polish transport only runs over HTTP(S); anything else is not a reachable host.
+  return isLoopbackHost(parts.hostname) ? null : parts.host;
+}
+
+/** True when the refine-selection shortcut can POST selected text to a remote cleanup provider. */
+function remoteRefineArmed(): boolean {
+  const key = (settings?.refine_selection_key ?? "Alt+1").trim();
+  return key !== "" && key.toLowerCase() !== "off";
+}
+
+/**
+ * Disclosure for remote text cleanup, or "" when nothing is sent out.
+ * `includeRefine` adds the refine-selection shortcut (a global surface); dictation views pass false.
+ */
+function cleanupPrivacyNote(includeRefine: boolean): string {
+  const host = remoteCleanupHost();
+  if (!host) return "";
+  const dictation = settings
+    ? Boolean(settings.llm_enabled) || settings.cleanup === "medium" || settings.cleanup === "high"
+    : false;
+  const refine = includeRefine && remoteRefineArmed();
+  if (dictation && refine) {
+    return `Transcripts and refined selections are sent to ${esc(host)} for text cleanup.`;
+  }
+  if (dictation) return `Transcripts are sent to ${esc(host)} for text cleanup.`;
+  if (refine) return `Selected text is sent to ${esc(host)} for text cleanup when you use Refine selection.`;
+  return "";
+}
+
+function joinSentences(...parts: string[]): string {
+  return parts.filter((p) => p.trim().length > 0).join(" ");
+}
+
+/** Speech-side privacy statement; never claims text stays on the computer. */
+function speechPrivacyNote(): string {
+  const speech = activeSpeech();
+  return speech.online
+    ? `Audio is sent to ${esc(speech.engineLabel)} for transcription.`
+    : "Speech runs locally on this computer.";
 }
 
 /** Live speech source: local catalog name, or the online API model name. */
@@ -841,22 +929,42 @@ function talkKeyLabel(k: string): string {
   }
 }
 
-/** Display name of the configured talk key. */
-function talkKey(): string {
-  const k = settings?.hotkey_key ?? (isMac ? "Fn" : "RightCtrl");
+/** Effective talk-key gesture: the Ctrl + Alt + Space combo always toggles. */
+function talkMode(): "hold" | "toggle" | "double_tap" {
+  const key = settings?.hotkey_key ?? (isMac ? "Fn" : "RightCtrl");
+  if (key === "CtrlAltSpace") return "toggle";
   const mode = settings?.recording_mode ?? "hold";
-  const label = talkKeyLabel(k);
-  if (mode === "double_tap") return `double-tap ${label}`;
-  return label;
+  return mode === "double_tap" ? "double_tap" : mode === "toggle" ? "toggle" : "hold";
 }
 
-/** True when the talk key is a hold-to-talk single key. */
-function talkHold(): boolean {
-  const mode = settings?.recording_mode ?? "hold";
-  return (
-    mode === "hold" &&
-    (settings?.hotkey_key ?? (isMac ? "Fn" : "RightCtrl")) !== "CtrlAltSpace"
-  );
+/** Base label of the configured talk key, without mode wording. */
+function talkKeyBase(): string {
+  return talkKeyLabel(settings?.hotkey_key ?? (isMac ? "Fn" : "RightCtrl"));
+}
+
+/** True when the talk key is Fn / Fn + Ctrl (macOS Input Monitoring applies). */
+function usesFnKey(): boolean {
+  return (settings?.hotkey_key ?? (isMac ? "Fn" : "RightCtrl")).startsWith("Fn");
+}
+
+/** One-line instruction for the active talk-key gesture. */
+function talkInstruction(): string {
+  const mode = talkMode();
+  if (mode === "double_tap") return "Double-tap to start, tap to stop";
+  return mode === "hold" ? "Hold the talk key, speak, release" : "Press the talk key, speak, press again";
+}
+
+/** Short imperative for the active talk-key gesture. */
+function talkPrompt(capitalize: boolean): string {
+  const key = talkKeyBase();
+  const mode = talkMode();
+  const s =
+    mode === "hold"
+      ? `hold ${key} and speak.`
+      : mode === "double_tap"
+        ? `double-tap ${key} to start, then speak.`
+        : `press ${key}, speak, then press ${key} again.`;
+  return capitalize ? s.charAt(0).toUpperCase() + s.slice(1) : s;
 }
 
 /** Lightweight tick: update footer + dictate bits without clobbering forms. */
@@ -877,14 +985,15 @@ function paintStatusBits(): void {
   if (pill) pill.textContent = activeSpeech().online ? "Online" : "Offline";
   const ms = document.getElementById("mic-state");
   if (ms) {
-    const key = talkKey();
+    const key = talkKeyBase();
+    const mode = talkMode();
     ms.textContent = status.recording
-      ? `Recording — ${talkHold() ? `release ${key}` : `press ${key} again`} to finish`
+      ? `Recording — ${mode === "hold" ? `release ${key} to finish` : mode === "double_tap" ? `tap ${key} to finish` : `press ${key} again to finish`}`
       : refining
         ? "Refining selection"
         : transcribing
           ? "Transcribing"
-          : `Idle — ${talkHold() ? `hold ${key}` : `press ${key}`} to talk`;
+          : `Idle — ${mode === "hold" ? `hold ${key} to talk` : mode === "double_tap" ? `double-tap ${key} to start` : `press ${key} to talk`}`;
   }
   const mb = document.getElementById("mic-btn") as HTMLButtonElement | null;
   if (mb) mb.classList.toggle("recording", status.recording);
@@ -1023,14 +1132,14 @@ function viewDictate(): string {
          <p class="muted">${
            speech.online
              ? `Set an API model name on AI Models — speech is currently using the online source.`
-             : `Download <b>${esc(speech.name)}</b> from AI Models first — everything runs offline after that.`
+             : `Download <b>${esc(speech.name)}</b> from AI Models first — speech runs locally on this computer after that.`
          }</p>
          <button class="small" id="goto-models">Open AI Models</button></div>`
       : "";
   const whisperWarn =
     !speech.online && status && status.engine === "whisper" && status.model_loaded && !status.whisper_binary
       ? `<div class="card warn-card"><h3>Whisper engine needs its binary</h3>
-         <p class="muted">Place <code>whisper-cli.exe</code> (whisper.cpp build) in <code>${esc(status.data_dir)}\\bin</code> or on PATH. Parakeet models need no binary.</p></div>`
+         <p class="muted">Place <code>${isMac ? "whisper-cli" : "whisper-cli.exe"}</code> (whisper.cpp build) in <code>${esc(status.data_dir)}${isMac ? "/" : "\\"}bin</code> or on PATH. Parakeet models need no binary.</p></div>`
       : "";
   const using = speech.name
     ? speech.online
@@ -1039,11 +1148,12 @@ function viewDictate(): string {
     : "";
   return `
     <h1>Dictate</h1>
-    <p class="page-sub">${
+    <p class="page-sub">${talkInstruction()} — text lands in whatever app has focus. ${joinSentences(
       speech.online
-        ? `Press the mic, speak, press again — text lands in the focused app. Speech uses <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}.`
-        : "Press the mic, speak, press again — text lands in whatever app has focus. 100% offline."
-    }</p>
+        ? `Speech uses <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}.`
+        : "Speech runs locally on this computer.",
+      cleanupPrivacyNote(false)
+    )}</p>
     ${warn}${whisperWarn}
     <div class="card">
       <div class="mic-wrap">
@@ -1051,7 +1161,9 @@ function viewDictate(): string {
         <div class="mic-state" id="mic-state"></div>
         <div class="rec-timer" id="rec-timer" hidden></div>
       </div>
-      <p class="hotkey-hint muted">Talk key <code>${talkHold() ? `hold ${talkKey()}` : talkKey()}</code> works from any app
+      <p class="hotkey-hint muted">Talk key <code>${esc(talkKeyBase())}</code>${
+        talkMode() === "hold" ? " (hold)" : talkMode() === "double_tap" ? " (double-tap to start, tap to stop)" : " (press to start/stop)"
+      } works from any app
       ${using}
       • Esc cancels this take
       • Paste last <code>${esc(settings?.paste_last_key ?? "Shift+Alt+Z")}</code>
@@ -1215,7 +1327,7 @@ function viewModels(): string {
         ${
           showConn
             ? `<div class="set-row">
-          <div><b>Polish after every dictation</b><div class="desc">Runs this prompt after local cleanup. Leave off to call the LLM only when cleanup is Medium or High.</div></div>
+          <div><b>Polish after every dictation</b><div class="desc">Runs this prompt after local cleanup. Leave off to run the text cleanup model only when Cleanup is Medium or High.</div></div>
           <input type="checkbox" id="llm-on" ${s?.llm_enabled ? "checked" : ""}>
         </div>
         <div class="row">
@@ -1239,7 +1351,7 @@ function viewModels(): string {
     ${pane}
     <div class="card provider-card"><h3>Speech source</h3>
       <div class="radio-list">
-        <label class="check"><input type="radio" name="audio-be" value="local" ${audioBe === "local" ? "checked" : ""}> Local (Parakeet / Whisper on this PC)</label>
+        <label class="check"><input type="radio" name="audio-be" value="local" ${audioBe === "local" ? "checked" : ""}> Local (Parakeet / Whisper on this computer)</label>
         <label class="check"><input type="radio" name="audio-be" value="openai_compat" ${audioBe === "openai_compat" ? "checked" : ""}> OpenAI-compatible API (<code>/v1/audio/transcriptions</code>)</label>
       </div>
       ${
@@ -1255,7 +1367,7 @@ function viewModels(): string {
         <button class="small" id="audio-save">Save audio API</button>
         <button class="ghost small" id="audio-test">Test — speak 1.5s</button>
       </div>`
-          : `<p class="provider-note">Dictation uses the downloaded model on this PC. Switch to the API option to send a spoken clip to a remote <code>/v1/audio/transcriptions</code> host.</p>
+          : `<p class="provider-note">Dictation uses the downloaded model on this computer. Switch to the API option to send a spoken clip to a remote <code>/v1/audio/transcriptions</code> host.</p>
       <div class="row">
         <button class="small" id="audio-save">Save audio source</button>
       </div>`
@@ -1308,11 +1420,13 @@ function viewSetup(): string {
        Toggle it in Settings → Auto-paste.</p>`;
   const macPerms = isMac ? `
     <div class="card"><h3>macOS permissions</h3>
-      <p class="muted">Same two grants SpeakType uses. Click <b>Enable</b> — allow the macOS prompt, then toggle <b>DictFlow</b> in the Accessibility list (not Terminal). Dev builds from the terminal are wrapped as DictFlow.app so they can appear there.</p>
+      <p class="muted">${usesFnKey()
+        ? "Microphone and Accessibility are required. Input Monitoring is only needed for Fn / Fn + Ctrl so the Globe key does not open the emoji panel."
+        : "Microphone and Accessibility are the two grants DictFlow needs."} Click <b>Enable</b> — allow the macOS prompt, then toggle <b>DictFlow</b> in the Accessibility list (not Terminal). Dev builds from the terminal are wrapped as DictFlow.app so they can appear there.</p>
       ${permRow("microphone", "Microphone", "Capture your voice for dictation.", !!perms?.microphone)}
-      ${permRow("accessibility", "Accessibility", "Fn talk key + paste Cmd+V. Look for DictFlow in the app list.", !!perms?.accessibility)}
-      ${isMac ? permRow("input_monitoring", "Input Monitoring", "Stops the Globe key from opening the emoji panel while DictFlow is open.", !!perms?.input_monitoring) : ""}
-      ${perms?.talk_key_live ? `<p class="talk-live">Talk key is live — hold Fn to dictate.</p>` : perms?.accessibility ? `<p class="talk-live muted">Accessibility granted — attaching the talk key…</p>` : ""}
+      ${permRow("accessibility", "Accessibility", "Talk key + paste Cmd+V. Look for DictFlow in the app list.", !!perms?.accessibility)}
+      ${usesFnKey() ? permRow("input_monitoring", "Input Monitoring", "Stops the Globe key from opening the emoji panel while DictFlow is open.", !!perms?.input_monitoring) : ""}
+      ${perms?.talk_key_live ? `<p class="talk-live">Talk key is live — ${esc(talkKeyBase())} is ready.</p>` : perms?.accessibility ? `<p class="talk-live muted">Accessibility granted — attaching the talk key…</p>` : ""}
     </div>` : "";
   return `
     <h1>Setup</h1>
@@ -1528,7 +1642,17 @@ function viewHome(): string {
         )
         .join("")
     : `<div class="timeline-head"><span>TODAY</span>${search}</div>
-       <div class="empty">${q ? "No matches." : `Nothing yet — hold ${esc(talkKey())} and speak.`}</div>`;
+       <div class="empty">${
+         q
+           ? "No matches."
+           : ready
+             ? `Nothing yet — ${esc(talkPrompt(false))}`
+             : speech.online
+               ? "No online model set — choose one in AI Models to start."
+               : "No model yet — download one in AI Models to start."
+       }</div>`;
+  const tap = talkMode() === "hold" ? "Hold" : talkMode() === "double_tap" ? "Double-tap" : "Press";
+  const cleanupNote = cleanupPrivacyNote(false);
   return `
     <div class="home">
       <div class="home-feed">
@@ -1537,10 +1661,15 @@ function viewHome(): string {
           <h2>${ready ? `Dictate anywhere on ${isMac ? "macOS" : "Windows"}` : "Set up DictFlow in a minute"}</h2>
           <p>${
             ready
-              ? speech.online
-                ? `Hold ${esc(talkKey())} and speak. Audio is transcribed by <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}.`
-                : `Hold ${esc(talkKey())} and speak. Text lands in the focused app. Everything stays on this PC.`
-              : "Download a speech model first. After that, dictation is fully offline."
+              ? joinSentences(
+                  speech.online
+                    ? `${esc(talkPrompt(true))} Audio is transcribed by <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}.`
+                    : `${esc(talkPrompt(true))} Text lands in the focused app. Speech runs locally on this computer.`,
+                  cleanupNote
+                )
+              : speech.online
+                ? "Set an API model name on AI Models to start."
+                : "Download a speech model first. After that, speech runs locally on this computer."
           }</p>
           <div><button class="light" id="${ready ? "hero-dictate" : "goto-models"}">${ready ? "Start now" : "Open AI Models"}</button></div>
         </div>
@@ -1554,10 +1683,15 @@ function viewHome(): string {
           <h4>${ready ? esc(speech.name) : "No model yet"}</h4>
           <p>${
             ready
-              ? speech.online
-                ? `Hold the talk key in any app. Speech uses ${esc(speech.engineLabel)} (${esc(speech.name)}).`
-                : "Hold the talk key in any app. Text never leaves this PC."
-              : "Download a model from AI Models to start dictating offline."
+              ? joinSentences(
+                  speech.online
+                    ? `${tap} the talk key in any app. Speech uses ${esc(speech.engineLabel)} (${esc(speech.name)}).`
+                    : `${tap} the talk key in any app. Speech runs locally on this computer.`,
+                  cleanupNote
+                )
+              : speech.online
+                ? "Set an API model name on AI Models to start."
+                : "Download a model from AI Models to start dictating locally."
           }</p>
           <button class="accent small" id="goto-history">View history</button>
         </div>
@@ -1627,8 +1761,8 @@ function viewSettings(): string {
     settings.llm_backend !== "off" &&
     (settings.llm_backend !== "s1_mini" || settings.llm_enabled);
   const cleanupOpts = optionTags(CLEANUPS, settings!.cleanup) +
-    `<option value="medium" ${settings.cleanup === "medium" ? "selected" : ""} ${llmReady ? "" : "disabled"}>Medium — LLM clean${llmReady ? "" : " (set Models → LLM)"}</option>
-     <option value="high" ${settings.cleanup === "high" ? "selected" : ""} ${llmReady ? "" : "disabled"}>High — LLM professional${llmReady ? "" : " (set Models → LLM)"}</option>`;
+    `<option value="medium" ${settings.cleanup === "medium" ? "selected" : ""} ${llmReady ? "" : "disabled"}>Medium — Text cleanup: Clean${llmReady ? "" : " (set up in AI Models → Text cleanup)"}</option>
+     <option value="high" ${settings.cleanup === "high" ? "selected" : ""} ${llmReady ? "" : "disabled"}>High — Text cleanup: Professional${llmReady ? "" : " (set up in AI Models → Text cleanup)"}</option>`;
   const hotkeyOpts = optionTags(hotkeySelectOptions(settings!.hotkey_key), settings!.hotkey_key);
   const modeOpts = optionTags(MODE_OPTIONS, settings!.recording_mode);
   const micOpts = `<option value="" ${!settings.audio_device ? "selected" : ""}>${isMac ? "System default" : "Windows default"}</option>` +
@@ -1641,7 +1775,11 @@ function viewSettings(): string {
   const refineOpts = optionTags(refineKeyOptions(settings!.refine_selection_key), settings!.refine_selection_key);
   return `
     <h1>Settings</h1>
-    <p class="page-sub">Everything stays on this PC. No accounts, no telemetry.</p>
+    <p class="page-sub">${joinSentences(
+      speechPrivacyNote(),
+      cleanupPrivacyNote(true),
+      "No accounts, no telemetry."
+    )}</p>
     <div class="card"><h3>Transcription</h3>
       <div class="set-row"><div><b>Model</b><div class="desc">${
         speech.online
@@ -1653,7 +1791,7 @@ function viewSettings(): string {
         <select id="set-lang">${langOpts}</select></div>
       <div class="set-row"><div><b>Auto-paste</b><div class="desc">Type the result into the focused app via ${isMac ? "Cmd+V" : "Ctrl+V"} right after transcribing.</div></div>
         <input type="checkbox" id="set-paste" ${settings.auto_paste ? "checked" : ""}></div>
-      <div class="set-row"><div><b>Cleanup</b><div class="desc">None / Light / Full are local rules. Medium and High need an LLM (Models → LLM, coming next).</div></div>
+      <div class="set-row"><div><b>Cleanup</b><div class="desc">None / Light / Full are local rules. Medium and High use the text cleanup model (choose one in AI Models → Text cleanup first).</div></div>
         <select id="set-cleanup">${cleanupOpts}</select></div>
       <div class="set-row"><div><b>Translate to English</b><div class="desc">Whisper only, needs a non-Auto language. Parakeet v3 hears 25 languages as-is.</div></div>
         <input type="checkbox" id="set-translate" ${settings.translate ? "checked" : ""}></div>
@@ -1661,7 +1799,7 @@ function viewSettings(): string {
     <div class="card"><h3>Talk key</h3>
       <div class="set-row"><div><b>Key</b><div class="desc">${isMac ? `<b>Fn / Globe</b> is the macOS default. While DictFlow is open it takes that key: dictation starts and the emoji panel stays closed. Quitting DictFlow puts the previous Globe action back. Allow Input Monitoring if macOS asks. Other single-key options never interfere with typing.` : `Right Ctrl is the safest default. Left Ctrl works but Ctrl+C/S/V briefly opens then discards the mic.`}</div></div>
         <select id="set-hotkey">${hotkeyOpts}</select></div>
-      <div class="set-row"><div><b>Mode</b><div class="desc">${isMac ? `<b>Hold</b>: hold to record, release to stop. <b>Tap toggle</b>: tap once to start, tap again to stop. <b>Double-tap</b> (Fn only): double-tap to start continuous dictation, tap once to stop — exactly like Apple dictation.` : `Hold: press-and-hold to record, release to transcribe. Toggle: press to start, press again to stop.`}</div></div>
+      <div class="set-row"><div><b>Mode</b><div class="desc">${isMac ? `<b>Hold</b>: hold to record, release to stop. <b>Tap toggle</b>: tap once to start, tap again to stop. <b>Double-tap</b>: double-tap to start continuous dictation, tap once to stop — exactly like Apple dictation.` : `Hold: press-and-hold to record, release to transcribe. Toggle: press to start, press again to stop.`}</div></div>
         <select id="set-mode">${modeOpts}</select></div>
     </div>
     <div class="card"><h3>Microphone</h3>
@@ -1673,13 +1811,13 @@ function viewSettings(): string {
         <input type="checkbox" id="set-overlay" ${settings.overlay_enabled ? "checked" : ""}></div>
       <div class="set-row"><div><b>Dock edge</b><div class="desc">Optional. Choosing an edge parks the pill there. Dragging it again leaves it where you drop it.</div></div>
         <select id="set-edge">${edgeOpts}</select></div>
-      <div class="set-row"><div><b>Paste last</b><div class="desc">Wispr default is Shift+Alt+Z. Pastes the newest transcript into the focused app.</div></div>
+      <div class="set-row"><div><b>Paste last</b><div class="desc">Default is Shift+Alt+Z. Pastes the newest transcript into the focused app.</div></div>
         <select id="set-paste-last">${pasteOpts}</select></div>
-      <div class="set-row"><div><b>Copy last</b><div class="desc">Wispr default is Shift+Alt+X. Copies without pasting.</div></div>
+      <div class="set-row"><div><b>Copy last</b><div class="desc">Default is Shift+Alt+X. Copies without pasting.</div></div>
         <select id="set-copy-last">${copyOpts}</select></div>
-      <div class="set-row"><div><b>Refine selection</b><div class="desc">Select text in any app, then press this shortcut. DictFlow rewrites it with the model from Models → Text cleanup and pastes over the selection. Default is ${isMac ? "Option+1" : "Alt+1"}.</div></div>
+      <div class="set-row"><div><b>Refine selection</b><div class="desc">Select text in any app, then press this shortcut. DictFlow rewrites it with the model from AI Models → Text cleanup and pastes over the selection. Default is ${isMac ? "Option+1" : "Alt+1"}.</div></div>
         <select id="set-refine">${refineOpts}</select></div>
-      <div class="set-row"><div><b>20-minute cap</b><div class="desc">Always warns at 19 minutes. Turn this on to auto-finish (keep) the take at 20, matching Wispr. Off = unlimited.</div></div>
+      <div class="set-row"><div><b>20-minute cap</b><div class="desc">Always warns at 19 minutes. Turn this on to auto-finish (keep) the take at 20 minutes. Off = unlimited.</div></div>
         <input type="checkbox" id="set-cap" ${settings.session_cap ? "checked" : ""}></div>
       <div class="set-row"><div><b>Transcribe while you talk</b><div class="desc">Cuts long dictation at natural pauses and transcribes each piece in the background, so the text appears sooner after you stop. Nothing is skipped. Turn off to transcribe the whole take at once.</div></div>
         <input type="checkbox" id="set-segment" ${settings.segment_dictation !== false ? "checked" : ""}></div>
@@ -1691,7 +1829,12 @@ function viewSettings(): string {
       }</div></div></div>
     </div>
     <div class="card"><h3>About</h3>
-      <div class="set-row"><div><b>Version</b><div class="desc">DictFlow ${esc(status?.version ?? "")} — MIT open source, 100% offline.</div></div>
+      <div class="set-row"><div><b>Version</b><div class="desc">DictFlow ${esc(status?.version ?? "")} — MIT open source. ${joinSentences(
+        speech.online
+          ? `Audio is sent to ${esc(speech.engineLabel)} (<b>${esc(speech.name)}</b>) for transcription.`
+          : "Speech runs locally on this computer.",
+        cleanupPrivacyNote(true)
+      )}</div></div>
         <button class="small ghost" id="check-updates">Check for updates</button></div>
       <div class="set-row"><div><b>Launch at Login</b><div class="desc">Launch minimized to the tray at login.</div></div>
         <input type="checkbox" id="set-autostart"></div>
@@ -1723,11 +1866,11 @@ function viewOnboard(): string {
   let body = "";
   if (onboardStep === "welcome") {
     body = `<h1>Welcome to DictFlow</h1>
-      <p class="page-sub">Hold a key, speak, and polished text lands in whichever app has focus. After you download a speech model, nothing leaves this PC.</p>
+      <p class="page-sub">Hold a key, speak, and polished text lands in whichever app has focus. After you download a speech model, speech runs locally on this computer.</p>
       <div class="card"><p>${
         isMac
-          ? "A few quick steps: enable macOS permissions, pick a talk key, test the mic, download the recommended model. You can skip any of them."
-          : "Four quick steps: pick a talk key, test the mic, download the recommended model. You can skip any of them."
+          ? "A few quick steps: pick a talk key, enable macOS permissions, test the mic, download the recommended model. You can skip any of them."
+          : "Three quick steps: pick a talk key, test the mic, download the recommended model. You can skip any of them."
       }</p></div>`;
   } else if (onboardStep === "talkkey") {
     body = `<h1>Talk key</h1>
@@ -1741,12 +1884,17 @@ function viewOnboard(): string {
         <div class="set-row"><div><b>Mode</b></div><select id="on-mode">${modeOpts}</select></div>
       </div>`;
   } else if (onboardStep === "permissions") {
+    const fnKey = usesFnKey();
     body = `<h1>Permissions</h1>
-      <p class="page-sub">Microphone to hear you. Accessibility for the global Fn key and Cmd+V paste — the same pair SpeakType asks for. Click Enable, allow the prompt, and toggle <b>DictFlow</b> in the list (not Terminal).</p>
+      <p class="page-sub">Microphone to hear you. Accessibility for the talk key and Cmd+V paste.${
+        fnKey
+          ? " Input Monitoring lets Fn / Globe start dictation without opening the emoji panel."
+          : ` ${esc(talkKeyBase())} is the talk key, so Input Monitoring is not needed.`
+      } Click Enable, allow the prompt, and toggle <b>DictFlow</b> in the list (not Terminal).</p>
       <div class="card">
         ${permRow("microphone", "Microphone", "Required to capture your voice.", !!perms?.microphone)}
-        ${permRow("accessibility", "Accessibility", "Required for Fn and paste. DictFlow must appear in the Accessibility app list.", !!perms?.accessibility)}
-        ${isMac ? permRow("input_monitoring", "Input Monitoring", "Required for Fn / Globe so macOS does not open the emoji panel.", !!perms?.input_monitoring) : ""}
+        ${permRow("accessibility", "Accessibility", "Required for the talk key and paste. DictFlow must appear in the Accessibility app list.", !!perms?.accessibility)}
+        ${fnKey ? permRow("input_monitoring", "Input Monitoring", "Required for Fn / Globe so macOS does not open the emoji panel.", !!perms?.input_monitoring) : ""}
         ${perms?.talk_key_live ? `<p class="talk-live">Talk key is live. Continue when you are ready.</p>` : perms?.accessibility ? `<p class="talk-live muted">Accessibility granted — attaching the talk key…</p>` : ""}
       </div>`;
   } else if (onboardStep === "mictest") {
@@ -1769,7 +1917,7 @@ function viewOnboard(): string {
          <div class="dl-file">${esc(recDl.file)}${recDl.pct != null ? ` — ${recDl.pct}%` : ""}</div>`
       : "";
     body = `<h1>Speech model</h1>
-      <p class="page-sub">Parakeet v3 is the recommended all-rounder (~670 MB, 25 languages). After this, dictation is fully offline.</p>
+      <p class="page-sub">Parakeet v3 is the recommended all-rounder (~670 MB, 25 languages). After this, speech runs locally on this computer.</p>
       <div class="card">
         <div class="model-name">${esc(rec?.name ?? recId)}</div>
         <p class="muted">${esc(rec?.essence ?? "Best all-rounder")} • ${esc(rec?.size_label ?? "~670 MB")}</p>

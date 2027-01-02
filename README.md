@@ -5,7 +5,7 @@ Hold a key, speak, release —
 text lands in whatever app has focus.
 
 Your voice stays on your machine. Your words go wherever you type.
-Nothing leaves your PC unless you turn on an optional online model.
+Nothing leaves your computer unless you turn on an optional online model.
 
 ![DictFlow](assets/screenshot.png)
 
@@ -38,8 +38,8 @@ Settings, models, and history live in
 4. Click into any text field (browser, editor, chat).
 5. Hold the talk key, speak, release. Text is pasted into the focused app.
 
-Default talk key is **Right Ctrl**. Change it in **Settings** to Left Ctrl,
-Scroll Lock, F9, or Ctrl+Alt+Space. Hold-to-talk or toggle.
+Default talk key is **Right Ctrl** on Windows and **Fn** on macOS. Change it in
+**Settings**. Hold-to-talk, toggle, or double-tap.
 
 Confirm the mic in **Setup** if a take is silent.
 
@@ -50,8 +50,10 @@ Confirm the mic in **Setup** if a take is silent.
 - **Two local engines** — Parakeet Ultra 0.6B / TDT 0.6B v3 (25
   languages) and v2 (English); Whisper tiny/base/small via an optional whisper.cpp sidecar.
 - **Optional online** — OpenAI-compatible speech (for example Groq) and an
-  optional LLM polish pass. API keys stay in Windows Credential Manager.
-- **Talk key** — hold or toggle; cancel with Esc or another key while held.
+  optional text cleanup model. API keys stay in Windows Credential Manager
+  (or DictFlow's private data folder on macOS).
+- **Talk key** — hold, toggle, or double-tap (macOS); cancel with Esc
+  or another key while held.
 - **Cleanup** — dictionary snippets, spoken punctuation, filler-word cleanup,
   smart trailing punctuation. With the cleanup model on, S1-mini runs fully
   on-device: punctuation, capitalization, fillers, and list structure.
