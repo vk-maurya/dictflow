@@ -1,4 +1,5 @@
-//! Offline spoken-command, list, and backtrack passes (P2). No LLM.
+//! Offline spoken-command, list, and discard-clause passes (P2). No LLM.
+//! Conversational word repairs live in `clean.rs` (single owner).
 
 use regex::Regex;
 
@@ -366,12 +367,15 @@ fn try_bullet_list(text: &str) -> Option<String> {
 
 const DISCARD: &[&str] = &["scratch that", "never mind", "disregard that"];
 
-/// Conservative backtrack: drop a clause after “scratch that” / “never mind”,
-/// and rewrite “X actually Y” / “X I mean Y” when X is not a pronoun.
+/// Drop a clause after “scratch that” / “never mind” / “disregard that”.
+///
+/// Word-level self-repairs (“5 actually 3”, “blue I mean red”, “no sorry”)
+/// are owned solely by `clean::repair` (called from `engine::rules_preprocess`
+/// right after `apply_offline_format`, and again inside `clean::clean`); the
+/// old word-list `rewrite_actually` / `rewrite_i_mean` passes were removed so
+/// the two implementations can no longer diverge.
 pub fn apply_backtrack(text: &str) -> String {
-    let mut out = drop_discard_commands(text);
-    out = rewrite_actually(&out);
-    rewrite_i_mean(&out)
+    drop_discard_commands(text)
 }
 
 fn drop_discard_commands(text: &str) -> String {
@@ -395,50 +399,8 @@ fn drop_discard_commands(text: &str) -> String {
     collapse_space_around_breaks(s.trim())
 }
 
-fn rewrite_actually(text: &str) -> String {
-    let toks: Vec<&str> = text.split_whitespace().collect();
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < toks.len() {
-        if toks[i].eq_ignore_ascii_case("actually") && i + 1 < toks.len() && !out.is_empty() {
-            let prev = out.last().unwrap().trim_matches(|c: char| c.is_ascii_punctuation());
-            if !crate::clean::PRONOUNS.contains(&prev.to_ascii_lowercase().as_str()) {
-                out.pop();
-                out.push(toks[i + 1].to_owned());
-                i += 2;
-                continue;
-            }
-        }
-        out.push(toks[i].to_owned());
-        i += 1;
-    }
-    out.join(" ")
-}
-
-fn rewrite_i_mean(text: &str) -> String {
-    let toks: Vec<&str> = text.split_whitespace().collect();
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < toks.len() {
-        let is_i = toks[i].eq_ignore_ascii_case("i")
-            || toks[i].eq_ignore_ascii_case("i,");
-        if is_i
-            && i + 2 < toks.len()
-            && toks[i + 1].eq_ignore_ascii_case("mean")
-            && !out.is_empty()
-        {
-            out.pop();
-            out.push(toks[i + 2].to_owned());
-            i += 3;
-            continue;
-        }
-        out.push(toks[i].to_owned());
-        i += 1;
-    }
-    out.join(" ")
-}
-
-/// Full P2 offline pass, before user dictionary + cleanup.
+/// Full P2 offline pass, before user dictionary + cleanup. Repairs are not
+/// done here; `engine::rules_preprocess` calls `clean::repair` right after.
 pub fn apply_offline_format(text: &str) -> String {
     let spoken = apply_spoken_commands(text);
     let back = apply_backtrack(&spoken);
@@ -554,22 +516,15 @@ mod tests {
     }
 
     #[test]
-    fn actually_rewrites_number_not_enjoyed() {
+    fn word_repairs_are_not_rewritten_here() {
+        // Repairs live in clean.rs; format only drops whole discard clauses.
         assert_eq!(
-            apply_backtrack("the meeting is at 5 actually 3"),
-            "the meeting is at 3"
+            apply_offline_format("the meeting is at 5 actually 3"),
+            "the meeting is at 5 actually 3"
         );
         assert_eq!(
-            apply_backtrack("I actually enjoyed it"),
-            "I actually enjoyed it"
-        );
-    }
-
-    #[test]
-    fn i_mean_replaces_previous_word() {
-        assert_eq!(
-            apply_backtrack("the color is blue I mean red"),
-            "the color is red"
+            apply_offline_format("the color is blue I mean red"),
+            "the color is blue I mean red"
         );
     }
 
