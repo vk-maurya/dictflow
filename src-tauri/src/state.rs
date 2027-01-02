@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{atomic::AtomicBool, Arc, Mutex};
+use std::sync::{atomic::AtomicBool, Arc, Mutex, MutexGuard};
 
 use tauri_plugin_global_shortcut::Shortcut;
 
@@ -17,6 +17,28 @@ use crate::settings::{
 };
 use crate::stats::UsageStats;
 use crate::text;
+
+/// Lock `AppState` without letting a poisoned mutex take the app down. A panic
+/// while the lock was held (e.g. an exhausted thread spawn, a bad UTF-8 slice)
+/// leaves no broken invariant in `AppState` — the next caller should carry on
+/// with the state as it was left rather than panic in series forever.
+///
+/// Lock-order rule: never hold `AppState` while calling cpal enumeration or
+/// stream setup, OS keyring / Credential Manager, network, sleeps, or disk
+/// I/O (`finish_recording`, WAV write, `remove_dir_all`, file reads/writes).
+/// Clone what you need under the lock, drop the guard, do the slow work, then
+/// reacquire to publish the result. `AppState` is the only process-wide order
+/// point; the samples mutex is always innermost (taken and released inside
+/// code that already holds `AppState`, never the other way around).
+pub(crate) fn lock_state(m: &Mutex<AppState>) -> MutexGuard<'_, AppState> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lock a sample buffer from the capture path without panicking on poison.
+/// The audio callback must never unwind: a panic there aborts the process.
+pub(crate) fn lock_samples(m: &Mutex<Vec<f32>>) -> MutexGuard<'_, Vec<f32>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Handles for the live capture thread (owns the `!Send` cpal stream).
 pub(crate) struct ActiveRecording {
@@ -348,5 +370,50 @@ mod tests {
         s.load_settings();
         assert_eq!(s.settings.language, "en");
         let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    #[test]
+    fn lock_state_recovers_from_a_poisoned_mutex() {
+        let mut s = test_state();
+        s.recording = true;
+        let m = Mutex::new(s);
+        let panicked = std::thread::scope(|scope| {
+            let m = &m;
+            scope
+                .spawn(move || {
+                    let _guard = lock_state(m);
+                    panic!("boom while holding the state lock");
+                })
+                .join()
+                .is_err()
+        });
+        assert!(panicked, "the worker must have panicked under the lock");
+        assert!(m.is_poisoned(), "the mutex is now poisoned");
+        // The next caller still gets the state instead of panicking.
+        let mut guard = lock_state(&m);
+        assert!(guard.recording);
+        guard.recording = false;
+        drop(guard);
+        assert!(!lock_state(&m).recording);
+        let _ = std::fs::remove_dir_all(&lock_state(&m).data_dir);
+    }
+
+    #[test]
+    fn lock_samples_recovers_from_a_poisoned_mutex() {
+        let m = Mutex::new(vec![0.5f32]);
+        let panicked = std::thread::scope(|scope| {
+            let m = &m;
+            scope
+                .spawn(move || {
+                    let mut guard = lock_samples(m);
+                    guard.push(0.25);
+                    panic!("boom while holding the samples lock");
+                })
+                .join()
+                .is_err()
+        });
+        assert!(panicked);
+        let recovered = lock_samples(&m).clone();
+        assert_eq!(recovered, vec![0.5, 0.25]);
     }
 }

@@ -119,11 +119,10 @@ pub(crate) fn hotkey_vks(key: &str) -> Option<()> {
 /// Idempotently route the combo shortcut: registered only while the combo is
 /// the configured talk key (re-registering a live hotkey fails as duplicate).
 pub(crate) fn apply_hotkey_registration(app: &tauri::AppHandle) {
-    let combo = app
-        .state::<Mutex<AppState>>()
-        .lock()
-        .map(|s| s.settings.hotkey_key == "CtrlAltSpace")
-        .unwrap_or(true);
+    let combo = {
+        let st = app.state::<Mutex<AppState>>();
+        crate::state::lock_state(st.inner()).settings.hotkey_key == "CtrlAltSpace"
+    };
     let shortcut: Shortcut = HOTKEY.parse().expect("hotkey parses");
     let gs = app.global_shortcut();
     let _ = gs.unregister(shortcut);
@@ -241,9 +240,7 @@ pub(crate) fn validate_refine_key(raw: &str, others: &[&str]) -> Result<String, 
 pub(crate) fn apply_utility_shortcuts(app: &tauri::AppHandle) {
     let (paste_raw, copy_raw, refine_raw, old) = {
         let st = app.state::<Mutex<AppState>>();
-        let Ok(mut s) = st.lock() else {
-            return;
-        };
+        let mut s = crate::state::lock_state(st.inner());
         let old = std::mem::take(&mut s.utility_shortcuts);
         (
             s.settings.paste_last_key.clone(),
@@ -272,9 +269,8 @@ pub(crate) fn apply_utility_shortcuts(app: &tauri::AppHandle) {
             Err(e) => log::warn!("utility shortcut skipped ({raw}): {e}"),
         }
     }
-    if let Ok(mut s) = app.state::<Mutex<AppState>>().lock() {
-        s.utility_shortcuts = next;
-    }
+    let st = app.state::<Mutex<AppState>>();
+    crate::state::lock_state(st.inner()).utility_shortcuts = next;
 }
 
 #[cfg(test)]

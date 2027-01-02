@@ -39,11 +39,8 @@ pub(crate) fn request_permission(app: AppHandle, kind: String) -> Result<PermSta
 }
 
 pub(crate) fn status(app: &AppHandle) -> PermStatus {
-    let key = app
-        .state::<Mutex<AppState>>()
-        .lock()
-        .map(|s| s.settings.hotkey_key.clone())
-        .unwrap_or_default();
+    let state = app.state::<Mutex<AppState>>();
+    let key = crate::state::lock_state(state.inner()).settings.hotkey_key.clone();
     PermStatus {
         microphone: microphone_granted(),
         accessibility: accessibility_granted(),
@@ -94,11 +91,8 @@ pub(crate) fn spawn_watcher(app: AppHandle) {
 
 #[cfg(target_os = "macos")]
 fn should_relaunch_for_taps(app: &AppHandle) -> bool {
-    let dir = app
-        .state::<Mutex<AppState>>()
-        .lock()
-        .map(|s| s.data_dir.clone())
-        .unwrap_or_else(|_| std::env::temp_dir());
+    let state = app.state::<Mutex<AppState>>();
+    let dir = crate::state::lock_state(state.inner()).data_dir.clone();
     let stamp = dir.join(".im-relaunch");
     if let Ok(meta) = std::fs::metadata(&stamp) {
         if let Ok(mtime) = meta.modified() {

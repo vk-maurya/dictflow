@@ -215,6 +215,8 @@ pub(crate) struct PolishCfg {
     pub s1_context: String,
 }
 
+/// Blocking: calls `polish::load_secrets`, which hits the OS keyring (Windows
+/// Credential Manager). Never call it while holding the `AppState` lock.
 pub(crate) fn polish_cfg(settings: &Settings, data_dir: &Path) -> PolishCfg {
     let secrets = polish::load_secrets(data_dir);
     let audio_base = if settings.audio_api_base.trim().is_empty() {
@@ -405,6 +407,8 @@ impl SttSettings {
         }
     }
 
+    /// Blocking: reads `secrets` (keyring on Windows). Call without the state
+    /// lock held.
     pub(crate) fn from_settings(settings: &Settings, data_dir: &Path) -> Self {
         let cfg = polish_cfg(settings, data_dir);
         SttSettings {

@@ -587,11 +587,9 @@ unsafe extern "C" fn on_event(
 
     let key = APP
         .get()
-        .and_then(|app| {
-            app.state::<Mutex<AppState>>()
-                .lock()
-                .ok()
-                .map(|s| s.settings.hotkey_key.clone())
+        .map(|app| {
+            let st = app.state::<Mutex<AppState>>();
+            crate::state::lock_state(st.inner()).settings.hotkey_key.clone()
         })
         .unwrap_or_default();
     if key.is_empty() || key == "CtrlAltSpace" {
@@ -602,7 +600,10 @@ unsafe extern "C" fn on_event(
     let keycode = CGEventGetIntegerValueField(event, KEYCODE_FIELD);
     let recording = APP
         .get()
-        .and_then(|app| app.state::<Mutex<AppState>>().lock().ok().map(|s| s.recording))
+        .map(|app| {
+            let st = app.state::<Mutex<AppState>>();
+            crate::state::lock_state(st.inner()).recording
+        })
         .unwrap_or(false);
 
     if etype == KEY_DOWN {
@@ -735,11 +736,10 @@ unsafe fn attach_tap() {
 }
 
 pub fn ensure(app: tauri::AppHandle, tx: tokio::sync::mpsc::UnboundedSender<TalkEdge>) {
-    let hotkey = app
-        .state::<Mutex<AppState>>()
-        .lock()
-        .map(|s| s.settings.hotkey_key.clone())
-        .unwrap_or_default();
+    let hotkey = {
+        let st = app.state::<Mutex<AppState>>();
+        crate::state::lock_state(st.inner()).settings.hotkey_key.clone()
+    };
     sync_globe_action(&hotkey);
     let initial_mode = mode_value(&hotkey);
     let _ = APP.set(app.clone());
