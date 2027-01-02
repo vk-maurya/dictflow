@@ -5,6 +5,7 @@ pub(crate) const RECORDING: &str = "dictflow://recording";
 pub(crate) const TRANSCRIBING: &str = "dictflow://transcribing";
 pub(crate) const REFINING: &str = "dictflow://refining";
 pub(crate) const REFINE_NOTICE: &str = "dictflow://refine-notice";
+pub(crate) const DICTATION_NOTICE: &str = "dictflow://dictation-notice";
 pub(crate) const DOWNLOAD: &str = "dictflow://download";
 pub(crate) const DOWNLOAD_PROGRESS: &str = "dictflow://download-progress";
 pub(crate) const HISTORY_UPDATED: &str = "dictflow://history-updated";
@@ -30,6 +31,7 @@ mod tests {
             super::TRANSCRIBING,
             super::REFINING,
             super::REFINE_NOTICE,
+            super::DICTATION_NOTICE,
             super::DOWNLOAD,
             super::DOWNLOAD_PROGRESS,
             super::HISTORY_UPDATED,

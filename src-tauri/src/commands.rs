@@ -820,9 +820,9 @@ pub(crate) fn import_dictionary(
     Ok(entries)
 }
 
-/// Set to `"owner/repo"` once the project is pushed to GitHub to enable the
-/// in-app update check (see docs/RELEASE.md).
-const UPDATE_CHECK_REPO: Option<&str> = None;
+/// Public repo whose latest published GitHub release is compared against the
+/// running build (see docs/RELEASE.md). Unauthenticated GitHub API lookup.
+const UPDATE_CHECK_REPO: Option<&str> = Some("vk-maurya/dictflow");
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct UpdateInfo {
@@ -831,6 +831,33 @@ pub(crate) struct UpdateInfo {
     url: Option<String>,
     available: bool,
     configured: bool,
+}
+
+/// True when `latest` is strictly newer than `current` (numeric dot-separated
+/// parts; a pre-release suffix like `-beta` is ignored). Keeps a dev build
+/// newer than the last published release from being told to "update" backwards.
+fn version_is_newer(latest: &str, current: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> {
+        v.trim_start_matches('v')
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let (l, c) = (parse(latest), parse(current));
+    let n = l.len().max(c.len());
+    for i in 0..n {
+        let (a, b) = (
+            l.get(i).copied().unwrap_or(0),
+            c.get(i).copied().unwrap_or(0),
+        );
+        if a != b {
+            return a > b;
+        }
+    }
+    false
 }
 
 #[tauri::command]
@@ -850,7 +877,12 @@ pub(crate) async fn check_for_updates() -> Result<UpdateInfo, String> {
         tag_name: String,
         html_url: String,
     }
-    let release: GhRelease = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| "Update check could not start".to_owned())?;
+    let resp = client
         .get(format!(
             "https://api.github.com/repos/{repo}/releases/latest"
         ))
@@ -858,15 +890,25 @@ pub(crate) async fn check_for_updates() -> Result<UpdateInfo, String> {
         .header("Accept", "application/vnd.github.v3+json")
         .send()
         .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| e.to_string())?
+        .map_err(|_| "Couldn't reach GitHub — check your internet connection".to_owned())?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(if status == reqwest::StatusCode::NOT_FOUND {
+            "No published release found on GitHub yet".to_owned()
+        } else if status == reqwest::StatusCode::FORBIDDEN
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            "GitHub is rate-limiting update checks — try again in a few minutes".to_owned()
+        } else {
+            format!("Update check failed (GitHub HTTP {})", status.as_u16())
+        });
+    }
+    let release: GhRelease = resp
         .json()
         .await
-        .map_err(|e| e.to_string())?;
-    let latest = release.tag_name.trim_start_matches('v').to_owned();
+        .map_err(|_| "GitHub returned an unexpected response".to_owned())?;
     Ok(UpdateInfo {
-        available: latest != current,
+        available: version_is_newer(&release.tag_name, &current),
         url: Some(release.html_url),
         latest: Some(release.tag_name),
         current,
@@ -1305,4 +1347,19 @@ pub(crate) fn delete_model(
         s.save_settings();
     }
     Ok(format!("deleted {}", entry.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_version_compares_numerically() {
+        assert!(version_is_newer("v0.4.0", "0.3.2"));
+        assert!(version_is_newer("0.3.10", "0.3.2"));
+        assert!(!version_is_newer("0.3.2", "0.3.2"));
+        // Dev build newer than the last release must not be told to update.
+        assert!(!version_is_newer("0.3.2", "0.3.3"));
+        assert!(!version_is_newer("v0.3.2-beta.1", "0.3.2"));
+    }
 }

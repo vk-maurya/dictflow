@@ -42,6 +42,25 @@ pub(crate) struct CommittedEvent {
     chip_ms: u64,
 }
 
+/// Outcome the user must see even when the main window is hidden: a failed
+/// paste, a take that produced no text, or a transcription error. Same shape
+/// as the refine notice (`{ message, error }`) so the UI can toast both alike.
+#[derive(Debug, Clone, Serialize)]
+struct Notice {
+    message: String,
+    error: bool,
+}
+
+fn emit_notice(app: &tauri::AppHandle, message: impl Into<String>, error: bool) {
+    let _ = app.emit(
+        crate::events::DICTATION_NOTICE,
+        Notice {
+            message: message.into(),
+            error,
+        },
+    );
+}
+
 pub(crate) fn committed(text: String) -> CommittedEvent {
     CommittedEvent {
         text,
@@ -411,10 +430,17 @@ pub(crate) async fn stop_transcribe(
         None => run_transcription(&input, &parakeet),
     })
     .await;
-    let result = finish_transcribe_task(app, &wav_for_cleanup, result)?;
+    let result = match finish_transcribe_task(app, &wav_for_cleanup, result) {
+        Ok(result) => result,
+        Err(e) => {
+            emit_notice(app, e.clone(), true);
+            return Err(e);
+        }
+    };
     let text = result.text.clone();
     if text.is_empty() {
         let _ = std::fs::remove_file(&wav_for_cleanup);
+        emit_notice(app, "nothing to paste after cleanup", true);
         return Ok("nothing to paste after cleanup".to_owned());
     }
 
@@ -443,10 +469,18 @@ pub(crate) async fn stop_transcribe(
     // Pasting must not kill the transcription if the foreground app rejects keys.
     match paste_text(app, &text, paste_target_for(app, saved_target)) {
         Ok(()) => Ok(format!("pasted: {}", truncate(&text, 80))),
-        Err(e) => Ok(format!(
-            "transcribed (paste failed: {e}): {}",
-            truncate(&text, 160)
-        )),
+        Err(e) => {
+            // The text is already in History; tell the user it did not land.
+            emit_notice(
+                app,
+                format!("Paste failed ({e}) — the text was saved to History"),
+                true,
+            );
+            Ok(format!(
+                "transcribed (paste failed: {e}): {}",
+                truncate(&text, 160)
+            ))
+        }
     }
 }
 

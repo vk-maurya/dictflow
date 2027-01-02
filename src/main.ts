@@ -2,7 +2,7 @@ import "./style.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import logoUrl from "../assets/logo-512.png";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import { attachConsole, error as logError } from "@tauri-apps/plugin-log";
 import { enable as autostartEnable, disable as autostartDisable, isEnabled as autostartIsEnabled } from "@tauri-apps/plugin-autostart";
 import { mockEnabled, mockState } from "./mockPreview";
@@ -654,13 +654,27 @@ function toast(msg: string, kind: "info" | "success" | "error" = "info", actionL
   setTimeout(() => el.remove(), kind === "error" ? 10000 : 4000);
 }
 
+/** Like toast(), but skips a message that is already on screen. Used for error
+ * and backend-notice paths, where the same failure can arrive twice: once as a
+ * `dictflow://dictation-notice` event and once as the invoke's rejection. */
+function toastOnce(msg: string, kind: "info" | "success" | "error" = "info"): void {
+  const box = document.getElementById("toasts");
+  if (box && Array.from(box.querySelectorAll(".toast")).some((t) => t.textContent === msg)) return;
+  toast(msg, kind);
+}
+
+/** Native confirm for destructive actions; resolves false on cancel or dialog error. */
+function confirmDanger(message: string, title: string, okLabel: string, cancelLabel = "Cancel"): Promise<boolean> {
+  return confirm(message, { title, kind: "warning", okLabel, cancelLabel }).catch(() => false);
+}
+
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T | null> {
   if (mockEnabled()) return null;
   try {
     return await invoke<T>(cmd, args);
   } catch (e) {
     logError(`invoke ${cmd} failed: ${e}`);
-    toast(`${e}`, "error");
+    toastOnce(`${e}`, "error");
     return null;
   }
 }
@@ -995,7 +1009,10 @@ async function transcribeFile(): Promise<void> {
   const text = await call<string>("transcribe_file", { path });
   if (text !== null) {
     lastResult = text;
-    toast("File transcribed — saved to History", "success");
+    // Cleanup can strip the whole transcript — the backend then returns a note
+    // instead of saving a dictation, so don't claim it was added to History.
+    if (text === "nothing to save after cleanup") toast(text, "error");
+    else toast("File transcribed — saved to History", "success");
     await refreshHistory();
   } else {
     lastResult = null;
@@ -1896,6 +1913,13 @@ function bindView(): void {
   document.querySelectorAll("[data-cancel-dl]").forEach((b) =>
     (b as HTMLButtonElement).onclick = async () => {
       const id = (b as HTMLButtonElement).dataset.cancelDl!;
+      const ok = await confirmDanger(
+        "Stop this download? Partial progress is discarded.",
+        "Cancel download",
+        "Stop download",
+        "Keep downloading",
+      );
+      if (!ok) return;
       const msg = await call<string>("cancel_download", { id });
       if (msg !== null) toast("Download cancelled", "info");
     }
@@ -1922,7 +1946,7 @@ function bindView(): void {
     (b as HTMLButtonElement).onclick = async () => {
       const id = (b as HTMLButtonElement).dataset.delModel!;
       const m = models.find((x) => x.id === id);
-      if (!window.confirm(`Delete ${m?.name ?? id} (${m?.size_label ?? ""}) from disk?`)) return;
+      if (!(await confirmDanger(`Delete ${m?.name ?? id} (${m?.size_label ?? ""}) from disk?`, "Delete model", "Delete"))) return;
       const msg = await call<string>("delete_model", { id });
       if (msg !== null) toast(msg, "success");
       await refreshModels();
@@ -1944,8 +1968,9 @@ function bindView(): void {
     modelsPane = "llm";
     renderView();
   });
-  const saveAudioApi = async () => {
-    if (!settings) return;
+  /** Returns false when the backend rejected the change (toast already shown). */
+  const saveAudioApi = async (): Promise<boolean> => {
+    if (!settings) return false;
     const be = (document.querySelector("input[name=audio-be]:checked") as HTMLInputElement | null)?.value ?? settings.audio_backend;
     const res = await call<Settings>("set_settings", {
       settings: {
@@ -1955,7 +1980,14 @@ function bindView(): void {
         audio_api_model: (document.getElementById("audio-model") as HTMLInputElement | null)?.value ?? settings.audio_api_model,
       },
     });
-    if (res) settings = res;
+    if (!res) {
+      // Backend rejected the change — reload the last accepted settings so the
+      // pane stops showing the value it refused.
+      await refreshSettings();
+      renderView();
+      return false;
+    }
+    settings = res;
     const key = (document.getElementById("audio-key") as HTMLInputElement | null)?.value ?? "";
     if (key.trim()) await call("set_provider_secrets", { audioApiKey: key, llmApiKey: null });
     await refreshProvider();
@@ -1963,9 +1995,11 @@ function bindView(): void {
     await refreshModels();
     toast("Audio source saved", "success");
     renderView();
+    return true;
   };
-  const saveLlm = async () => {
-    if (!settings) return;
+  /** Returns false when the backend rejected the change (toast already shown). */
+  const saveLlm = async (): Promise<boolean> => {
+    if (!settings) return false;
     const be = (document.querySelector("input[name=llm-be]:checked") as HTMLInputElement | null)?.value ?? settings.llm_backend;
     const resolved = resolveSavedPrompt(
       (document.getElementById("llm-preset") as HTMLSelectElement | null)?.value ?? settings.llm_preset,
@@ -1989,7 +2023,13 @@ function bindView(): void {
         s1_context: (document.getElementById("s1-context") as HTMLSelectElement | null)?.value ?? settings.s1_context ?? "general",
       },
     });
-    if (!res) return;
+    if (!res) {
+      // Backend rejected the change — reload the last accepted settings so the
+      // pane stops showing the value it refused.
+      await refreshSettings();
+      renderView();
+      return false;
+    }
     settings = res;
     const key = (document.getElementById("llm-key") as HTMLInputElement | null)?.value ?? "";
     if (key.trim()) await call("set_provider_secrets", { audioApiKey: null, llmApiKey: key });
@@ -1997,6 +2037,7 @@ function bindView(): void {
     await refreshModels();
     toast("Text cleanup settings saved", "success");
     renderView();
+    return true;
   };
   document.getElementById("audio-save")?.addEventListener("click", () => saveAudioApi().catch(() => undefined));
   document.getElementById("audio-host")?.addEventListener("change", () => {
@@ -2021,7 +2062,7 @@ function bindView(): void {
     if (msg !== null) toast(msg, "success");
   });
   document.getElementById("s1-remove")?.addEventListener("click", async () => {
-    if (!window.confirm("Remove S1-mini and its local llama.cpp runtime?")) return;
+    if (!(await confirmDanger("Remove S1-mini and its local llama.cpp runtime?", "Remove S1-mini", "Remove"))) return;
     const msg = await call<string>("delete_text_model");
     if (msg !== null) toast(msg, "success");
     await refreshSettings();
@@ -2084,7 +2125,7 @@ function bindView(): void {
     await saveLlm();
   });
   document.getElementById("audio-test")?.addEventListener("click", async () => {
-    await saveAudioApi();
+    if (!(await saveAudioApi())) return;
     toast("Speak now — recording 1.5 seconds", "info");
     const btn = document.getElementById("audio-test") as HTMLButtonElement | null;
     if (btn) {
@@ -2100,7 +2141,7 @@ function bindView(): void {
     else if (btn) renderView();
   });
   document.getElementById("llm-test")?.addEventListener("click", async () => {
-    await saveLlm();
+    if (!(await saveLlm())) return;
     const msg = await call<string>("test_llm");
     if (msg !== null) toast(msg, "success");
   });
@@ -2133,6 +2174,13 @@ function bindView(): void {
     renderHistoryList();
   });
   (document.getElementById("hist-clear") as HTMLButtonElement | null)?.addEventListener("click", async () => {
+    if (!history.length) return;
+    const ok = await confirmDanger(
+      `Delete all ${history.length} dictation${history.length === 1 ? "" : "s"} and their audio? Insights totals are kept.`,
+      "Clear history",
+      "Clear all",
+    );
+    if (!ok) return;
     await call("clear_history");
     await refreshHistory();
     toast("History cleared — Insights totals kept", "success");
@@ -2145,6 +2193,8 @@ function bindView(): void {
   );
   document.querySelectorAll("[data-del-hist]").forEach((b) =>
     (b as HTMLButtonElement).onclick = async () => {
+      const ok = await confirmDanger("Delete this dictation and its audio?", "Delete dictation", "Delete");
+      if (!ok) return;
       await call("delete_history_item", { index: Number((b as HTMLButtonElement).dataset.delHist) });
       await refreshHistory();
     }
@@ -2182,6 +2232,12 @@ function bindView(): void {
     if (msg !== null) toast(msg, "success");
   });
   (document.getElementById("dict-import") as HTMLButtonElement | null)?.addEventListener("click", async () => {
+    const ok = await confirmDanger(
+      "Importing replaces the current dictionary with the file's rules?",
+      "Import dictionary",
+      "Replace dictionary",
+    );
+    if (!ok) return;
     const path = await open({
       multiple: false,
       filters: [{ name: "JSON", extensions: ["json"] }],
@@ -2202,7 +2258,12 @@ function bindView(): void {
   );
   document.querySelectorAll("[data-dict-del]").forEach((b) =>
     (b as HTMLButtonElement).onclick = async () => {
-      await call("delete_dictionary_entry", { id: (b as HTMLButtonElement).dataset.dictDel });
+      const id = (b as HTMLButtonElement).dataset.dictDel;
+      const row = dict.find((e) => e.id === id);
+      const label = row ? `“${row.trigger}” → “${row.replacement || "(delete)"}”` : "this rule";
+      const ok = await confirmDanger(`Delete ${label}?`, "Delete dictionary rule", "Delete");
+      if (!ok) return;
+      await call("delete_dictionary_entry", { id });
       await refreshDict();
     }
   );
@@ -2283,12 +2344,17 @@ function bindView(): void {
       segment_dictation: sseg?.checked ?? settings.segment_dictation,
     };
     const res = await call<Settings>("set_settings", { settings: next });
-    if (res) {
-      settings = res;
-      await refreshModels();
-      await refreshStatus();
+    if (!res) {
+      // Rejected (toast already shown by call()): reload the last accepted
+      // settings so the control stops showing the value the backend refused.
+      await refreshSettings();
       renderView();
+      return;
     }
+    settings = res;
+    await refreshModels();
+    await refreshStatus();
+    renderView();
   };
   sm?.addEventListener("change", saveSettings);
   sl?.addEventListener("change", saveSettings);
@@ -2356,7 +2422,7 @@ function bindView(): void {
   (document.getElementById("check-updates") as HTMLButtonElement | null)?.addEventListener("click", async () => {
     const u = await call<UpdateInfo>("check_for_updates");
     if (!u) return;
-    if (!u.configured) toast("Update check isn't wired to a repo yet (see docs/RELEASE.md)", "info");
+    if (!u.configured) toast("Update check isn't available in this build", "info");
     else if (u.available) toast(`Update available: ${u.latest} — ${u.url}`, "success");
     else toast(`You're on the latest version (${u.current})`, "success");
   });
@@ -2438,6 +2504,11 @@ async function boot(): Promise<void> {
   await listen<{ text: string; chip_ms?: number }>("dictflow://committed", (e) => {
     lastResult = e.payload.text;
     if (view === "dictate") renderView();
+  });
+  // Failed paste, blank audio, or transcription error — surfaced as a toast
+  // because the Dictate "Last result" card is invisible when the window is hidden.
+  await listen<{ message: string; error: boolean }>("dictflow://dictation-notice", (e) => {
+    toastOnce(e.payload.message, e.payload.error ? "error" : "info");
   });
   await listen<string>("dictflow://cleanup-fallback", (e) => {
     toast(e.payload, "info");
