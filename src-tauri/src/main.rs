@@ -99,7 +99,9 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
+        // No tauri-plugin-fs registration: the webview has no fs:* permissions
+        // and no frontend code imports @tauri-apps/plugin-fs. The dialog plugin
+        // still builds (it only uses fs's optional try_fs_scope()).
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             crate::tray::show_main_window(app);
         }))

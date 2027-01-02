@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "Capability for the DictFlow overlay window. src/overlay.ts only invokes app commands (not ACL-gated) and listens for dictflow:// events. No filesystem, dialog, autostart, log, window, webview, or tray permissions.",
+  "windows": ["overlay"],
+  "permissions": [
+    "core:event:allow-listen"
+  ]
+}
