@@ -19,7 +19,7 @@ use crate::segment_jobs::{next_take_id, SegmentSession};
 use crate::segmenter::{find_vad_model, make_source};
 use crate::session;
 use crate::settings::{active_speech_id, truncate, NewHistory};
-use crate::state::AppState;
+use crate::state::{lock_state, AppState};
 use crate::text;
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,9 +50,9 @@ pub(crate) fn committed(text: String) -> CommittedEvent {
 }
 
 pub(crate) fn set_transcribing(app: &tauri::AppHandle, on: bool) {
-    if let Ok(mut s) = app.state::<Mutex<AppState>>().lock() {
-        s.transcribing = on;
-    }
+    // Poison-tolerant: called from the talk-key path right after a caught
+    // panic, and a skipped update would leave `transcribing` stuck true.
+    lock_state(&app.state::<Mutex<AppState>>(), "set_transcribing").transcribing = on;
     let _ = app.emit(crate::events::TRANSCRIBING, on);
 }
 
@@ -381,7 +381,7 @@ pub(crate) async fn stop_transcribe(
 ) -> Result<String, String> {
     // Snapshot everything the heavy work needs, then release the lock.
     let (input, parakeet, duration_secs, history_model, audio, cleanup, segments) = {
-        let mut s = state.lock().unwrap();
+        let mut s = lock_state(&state, "stop_transcribe");
         s.hotkey_owned = false;
         let take = finish_recording(&mut s).map_err(|e| e.to_string())?;
         let (wav, duration_secs, segments) = (take.wav_path, take.duration_secs, take.segments);
@@ -419,7 +419,7 @@ pub(crate) async fn stop_transcribe(
     }
 
     let (auto_paste, saved_target) = {
-        let mut s = state.lock().unwrap();
+        let mut s = lock_state(&state, "stop_transcribe history");
         s.push_history(NewHistory {
             text: result.text,
             raw_text: result.raw_text,
