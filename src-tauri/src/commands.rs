@@ -904,16 +904,43 @@ pub(crate) fn set_provider_secrets(
     audio_api_key: Option<String>,
     llm_api_key: Option<String>,
 ) -> Result<ProviderStatus, String> {
-    let dir = state.lock().unwrap().data_dir.clone();
+    let (dir, settings) = {
+        let st = state.lock().unwrap();
+        (st.data_dir.clone(), st.settings.clone())
+    };
     let mut s = polish::load_secrets(&dir);
+    // Bind each stored key to the origin of the base URL it was entered for,
+    // so re-pointing the base at another host later does not send the key
+    // there (SEC-09). Legacy keys without a binding keep an empty host and
+    // are only sent to the built-in provider hosts (see polish::key_allowed_for_base).
     if let Some(k) = audio_api_key {
-        if !k.trim().is_empty() && !k.contains('…') {
-            s.audio_api_key = k.trim().to_owned();
+        let k = k.trim();
+        if !k.is_empty() && !k.contains('…') {
+            if k.contains(['\r', '\n']) {
+                return Err("audio API key must be a single line".to_owned());
+            }
+            let base = if settings.audio_api_base.trim().is_empty() {
+                polish::default_base("openai_compat")
+            } else {
+                settings.audio_api_base.trim()
+            };
+            let host = polish::origin_of(base)
+                .ok_or_else(|| "Audio API base URL is not a valid http(s) URL".to_owned())?;
+            s.audio_api_key = k.to_owned();
+            s.audio_api_host = host;
         }
     }
     if let Some(k) = llm_api_key {
-        if !k.trim().is_empty() && !k.contains('…') {
-            s.llm_api_key = k.trim().to_owned();
+        let k = k.trim();
+        if !k.is_empty() && !k.contains('…') {
+            if k.contains(['\r', '\n']) {
+                return Err("cleanup API key must be a single line".to_owned());
+            }
+            let base = polish::canonical_llm_base(&settings.llm_backend, &settings.llm_api_base);
+            let host = polish::origin_of(&base)
+                .ok_or_else(|| "Cleanup API base URL is not a valid http(s) URL".to_owned())?;
+            s.llm_api_key = k.to_owned();
+            s.llm_api_host = host;
         }
     }
     polish::save_secrets(&dir, &s).map_err(|e| e.to_string())?;
@@ -947,6 +974,7 @@ pub(crate) fn test_llm(state: State<'_, Mutex<AppState>>) -> Result<String, Stri
         backend: &cfg.llm_backend,
         base_url: &cfg.llm_api_base,
         api_key: &cfg.llm_api_key,
+        key_host: &cfg.llm_api_key_host,
         model: &cfg.llm_api_model,
         preset: &cfg.llm_preset,
         custom_prompt: &cfg.llm_custom_prompt,
@@ -1000,10 +1028,11 @@ pub(crate) async fn test_audio_api(app: tauri::AppHandle) -> Result<String, Stri
     let _ = std::fs::remove_file(&wav);
     let base = cfg.audio_api_base.clone();
     let key = cfg.audio_api_key.clone();
+    let key_host = cfg.audio_api_key_host.clone();
     let model = cfg.audio_api_model.clone();
     let timeout = cfg.llm_timeout_ms.max(15_000);
     let result = tokio::task::spawn_blocking(move || {
-        polish::transcribe_openai(&base, &key, &model, timeout, &bytes)
+        polish::transcribe_openai(&base, &key, &key_host, &model, timeout, &bytes)
     })
     .await
     .map_err(|e| format!("audio test task failed: {e}"))?;
@@ -1073,6 +1102,15 @@ pub(crate) fn set_settings(
         "off" | "s1_mini" | "local" | "openai_compat" | "openrouter" | "anthropic"
     ) {
         return Err(format!("unknown LLM backend: {}", settings.llm_backend));
+    }
+    // Endpoint trust (SEC-04/09): only the base URL of an active backend is
+    // validated, so an inactive field left over from an older version cannot
+    // block unrelated settings saves. Requests re-check in polish::client().
+    if settings.audio_backend == "openai_compat" {
+        polish::validate_api_base("Audio API base URL", &settings.audio_api_base)?;
+    }
+    if !matches!(settings.llm_backend.as_str(), "off" | "s1_mini") {
+        polish::validate_api_base("Cleanup API base URL", &settings.llm_api_base)?;
     }
     if !matches!(
         settings.s1_styling.as_str(),
@@ -1305,4 +1343,58 @@ pub(crate) fn delete_model(
         s.save_settings();
     }
     Ok(format!("deleted {}", entry.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifies_size_and_sha256_together() {
+        let path = std::env::temp_dir().join(format!(
+            "dictflow-hash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"abc").unwrap();
+        assert!(file_matches(
+            &path,
+            3,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        ));
+        assert!(!file_matches(&path, 4, ""));
+        assert!(!file_matches(&path, 3, "bad"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Only the base URL of the active backend is validated for saving.
+    fn base_error(audio_backend: &str, audio_base: &str, llm_backend: &str, llm_base: &str) -> Option<String> {
+        if audio_backend == "openai_compat" {
+            if let Err(e) = polish::validate_api_base("Audio API base URL", audio_base) {
+                return Some(e);
+            }
+        }
+        if !matches!(llm_backend, "off" | "s1_mini") {
+            if let Err(e) = polish::validate_api_base("Cleanup API base URL", llm_base) {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn settings_reject_plain_http_remote_bases_but_allow_local_and_inactive() {
+        assert!(base_error("local", "http://evil.example/v1", "off", "http://evil.example/v1").is_none());
+        assert!(base_error("openai_compat", "https://api.groq.com/openai/v1", "off", "").is_none());
+        assert!(base_error("openai_compat", "http://127.0.0.1:9000/v1", "off", "").is_none());
+        assert!(base_error("openai_compat", "http://api.groq.com/openai/v1", "off", "").is_some());
+        assert!(base_error("local", "", "anthropic", "http://api.anthropic.com").is_some());
+        assert!(base_error("local", "", "s1_mini", "http://127.0.0.1:1/v1").is_none());
+        assert!(base_error("local", "", "local", "http://localhost:11434/v1").is_none());
+        assert!(base_error("local", "", "openai_compat", "https://openrouter.ai/api/v1").is_none());
+        assert!(base_error("local", "", "openai_compat", "ftp://openrouter.ai/api/v1").is_some());
+    }
 }
