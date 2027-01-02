@@ -501,7 +501,7 @@ function fmtClock(sec: number): string {
 
 function fmtCompact(n: number): string {
   if (n < 1000) return n.toLocaleString();
-  const [v, suffix] = n >= 1_000_000 ? [n / 1_000_000, "M"] : [n / 1000, "K"];
+  const [v, suffix]: [number, string] = n >= 1_000_000 ? [n / 1_000_000, "M"] : [n / 1000, "K"];
   return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}${suffix}`;
 }
 
