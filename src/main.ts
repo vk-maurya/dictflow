@@ -841,6 +841,13 @@ function talkHold(): boolean {
   );
 }
 
+/** Imperative talk-key instruction for the hero banner: "Hold Fn" / "Double-tap Fn" / "Press Right Ctrl". */
+function talkInstruction(): string {
+  if (talkHold()) return `Hold ${talkKey()}`;
+  const k = talkKey();
+  return k.startsWith("double-tap ") ? `Double-tap ${k.slice("double-tap ".length)}` : `Press ${k}`;
+}
+
 /** Lightweight tick: update footer + dictate bits without clobbering forms. */
 function paintStatusBits(): void {
   if (!status) return;
@@ -1020,6 +1027,7 @@ function viewDictate(): string {
       ? ` • Using <b>${esc(speech.name)}</b> (${esc(speech.engineLabel)})`
       : ` • Using <b>${esc(speech.name)}</b>${speech.languages ? ` (${esc(speech.languages)})` : ""}`
     : "";
+  const heroTalk = esc(talkInstruction());
   return `
     <div class="greeting">${greeting()}</div>
     <div class="hero-banner">
@@ -1027,8 +1035,8 @@ function viewDictate(): string {
       <p>${
         ready
           ? speech.online
-            ? `Hold ${esc(talkKey())} and speak. Audio is transcribed by <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}.`
-            : `Hold ${esc(talkKey())} and speak. Text lands in the focused app. Everything stays on this PC.`
+            ? `${heroTalk} and speak. Audio is transcribed by <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}.`
+            : `${heroTalk} and speak. Text lands in the focused app. Everything stays on this PC.`
           : "Download a speech model first. After that, dictation is fully offline."
       }</p>
     </div>
@@ -2172,6 +2180,9 @@ function bindView(): void {
       settings = res;
       await refreshModels();
       await refreshStatus();
+      // Keep audioDevices[].is_selected in sync when #set-mic changes, so the
+      // "selected" badges below the dropdown don't stay stale until Refresh.
+      await refreshAudioDevices();
       renderView();
     }
   };

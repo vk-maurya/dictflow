@@ -55,7 +55,7 @@ stop key ──► tail piece queued ──► finish() ──► join_raw (in o
   errors; if every piece is empty the take reports blank audio. Cancel sets a
   flag so queued pieces never reach the engine.
 - **Late start.** The session is installed about 2 s after recording begins, so
-  the 1.5 s Setup mic test never builds a VAD. It catches up on the buffer in
+  the 1.5 s mic test (Settings → Device & permissions, or onboarding) never builds a VAD. It catches up on the buffer in
   one poll.
 - **Imported files** (`transcribe_file`) use the same cutter offline via
   `run_file_transcription`.
