@@ -51,7 +51,6 @@ pub(crate) fn should_paste(selection: &str, rewritten: &str) -> bool {
     !next.is_empty() && next != selection.trim()
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AfterRefine {
     /// Put the pre-copy clipboard snapshot back.
@@ -60,12 +59,27 @@ pub(crate) enum AfterRefine {
     LeaveClipboard,
 }
 
-#[cfg(test)]
-pub(crate) fn after_refine(selection: &str, rewritten: &str, clipboard_now: Option<&str>) -> AfterRefine {
-    if !should_paste(selection, rewritten) {
-        return AfterRefine::Original;
-    }
-    if clipboard_now == Some(rewritten.trim()) {
+/// Decides whether refine may put the pre-copy clipboard snapshot back.
+/// `clipboard_now` is the clipboard text right now. Restore only when the
+/// clipboard still holds something DictFlow put there — the sentinel, the
+/// captured selection, the rewritten text, or the original itself — so a
+/// value the user copied during the model call is never clobbered (SEC-10).
+pub(crate) fn after_refine(
+    original: Option<&str>,
+    sentinel: &str,
+    selection: &str,
+    rewritten: &str,
+    clipboard_now: Option<&str>,
+) -> AfterRefine {
+    let Some(now) = clipboard_now else {
+        return AfterRefine::LeaveClipboard;
+    };
+    let ours = now == sentinel
+        || now == selection.trim()
+        || (!should_paste(selection, rewritten) && now == selection)
+        || (should_paste(selection, rewritten) && now == rewritten.trim())
+        || original.is_some_and(|o| now == o);
+    if ours {
         AfterRefine::Original
     } else {
         AfterRefine::LeaveClipboard
@@ -77,13 +91,33 @@ pub(crate) fn after_refine(selection: &str, rewritten: &str, clipboard_now: Opti
 #[cfg(test)]
 pub(crate) fn restored_text<'a>(
     original: &'a str,
+    sentinel: &str,
     selection: &str,
     rewritten: &str,
     clipboard_now: Option<&str>,
 ) -> Option<&'a str> {
-    match after_refine(selection, rewritten, clipboard_now) {
+    match after_refine(Some(original), sentinel, selection, rewritten, clipboard_now) {
         AfterRefine::Original => Some(original),
         AfterRefine::LeaveClipboard => None,
+    }
+}
+
+/// Puts the pre-refine clipboard back only if the clipboard still holds
+/// something refine put there. Otherwise the user (or another app) changed
+/// it and it is left alone.
+fn restore_if_ours(read: &paste::SelectionRead, captured: &str, rewritten: Option<&str>) {
+    let original = match &read.snapshot {
+        paste::ClipboardSnapshot::Text(t) => Some(t.as_str()),
+        _ => None,
+    };
+    let now = paste::clipboard_text_now();
+    let rewritten = rewritten.unwrap_or("");
+    if after_refine(original, &read.sentinel, captured, rewritten, now.as_deref())
+        == AfterRefine::Original
+    {
+        let _ = paste::restore_clipboard(&read.snapshot);
+    } else {
+        log::info!("refine: clipboard changed during refine; leaving it alone");
     }
 }
 
@@ -149,7 +183,8 @@ pub(crate) fn refine_selection_text(
 }
 
 fn refine_timeout(timeout_ms: u64) -> u64 {
-    timeout_ms.max(REFINE_MIN_TIMEOUT_MS)
+    // Clamp defensively even if settings were hand-edited (REL-09).
+    timeout_ms.clamp(REFINE_MIN_TIMEOUT_MS, polish::MAX_TIMEOUT_MS)
 }
 
 #[derive(Clone, Serialize)]
@@ -240,13 +275,13 @@ fn blocking_refine(app: tauri::AppHandle) -> Result<(), Notice> {
     });
     let text = match captured {
         Capture::NoSelection => {
-            let _ = paste::restore_clipboard(&read.snapshot);
+            restore_if_ours(&read, &read.sentinel, None);
             return Err(Notice::info(
                 "Select text, then press the refine shortcut.",
             ));
         }
         Capture::TooLong { limit } => {
-            let _ = paste::restore_clipboard(&read.snapshot);
+            restore_if_ours(&read, &read.sentinel, None);
             return Err(Notice::info(format!(
                 "That selection is longer than {limit} characters, so it was left unchanged."
             )));
@@ -278,12 +313,12 @@ fn blocking_refine(app: tauri::AppHandle) -> Result<(), Notice> {
         }
         Err(err) => {
             log::warn!("refine: model failed: {err:#}");
-            let _ = paste::restore_clipboard(&read.snapshot);
+            restore_if_ours(&read, &text, None);
             return Err(Notice::error(brief(&err)));
         }
     };
     if !should_paste(&text, &rewritten) {
-        let _ = paste::restore_clipboard(&read.snapshot);
+        restore_if_ours(&read, &text, Some(&rewritten));
         return Ok(());
     }
     let cleaned = rewritten.trim().to_owned();
@@ -359,21 +394,39 @@ mod tests {
 
         let original = "keep me";
         let selection = "teh cat";
+        let sentinel = "\u{2060}dictflow-refine-1";
         assert_ne!(original, selection);
         assert_eq!(
-            restored_text(original, selection, "the cat", Some("the cat")),
+            restored_text(original, sentinel, selection, "the cat", Some("the cat")),
             Some(original)
         );
         assert_ne!(
-            restored_text(original, selection, "the cat", Some("the cat")),
+            restored_text(original, sentinel, selection, "the cat", Some("the cat")),
             Some(selection)
         );
+        // The sentinel or the captured selection still on the clipboard means
+        // nothing else was copied: restore is safe.
         assert_eq!(
-            restored_text(original, selection, selection, Some(selection)),
+            restored_text(original, sentinel, selection, selection, Some(sentinel)),
             Some(original)
         );
         assert_eq!(
-            restored_text(original, selection, "the cat", Some("user changed")),
+            restored_text(original, sentinel, selection, selection, Some(selection)),
+            Some(original)
+        );
+        // The original itself still there: value unchanged, restore is a no-op.
+        assert_eq!(
+            restored_text(original, sentinel, selection, "the cat", Some(original)),
+            Some(original)
+        );
+        // User copied something else during the model call: leave it alone.
+        assert_eq!(
+            restored_text(original, sentinel, selection, "the cat", Some("user changed")),
+            None
+        );
+        // Clipboard became image/empty: leave it alone too.
+        assert_eq!(
+            restored_text(original, sentinel, selection, "the cat", None),
             None
         );
     }

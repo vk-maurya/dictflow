@@ -61,12 +61,14 @@ mod cred {
             .map_err(|e| anyhow::anyhow!("keyring write: {e}"))
     }
 
-    #[cfg(test)]
-    pub fn delete(key: &str) -> bool {
-        keyring::Entry::new(KEYRING_SERVICE, key)
-            .ok()
-            .and_then(|e| e.delete_credential().ok())
-            .is_some()
+    /// Removes a stored credential. Missing credentials count as deleted.
+    pub fn delete(key: &str) -> Result<()> {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, key)
+            .map_err(|e| anyhow::anyhow!("keyring entry: {e}"))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("keyring delete: {e}")),
+        }
     }
 }
 
@@ -95,6 +97,17 @@ pub fn save_secrets(data_dir: &Path, secrets: &Secrets) -> Result<()> {
         if !secrets.llm_api_key.trim().is_empty() {
             current.llm_api_key = secrets.llm_api_key.trim().to_owned();
         }
+        for label in ["audio", "llm"] {
+            let key = if label == "audio" {
+                &current.audio_api_key
+            } else {
+                &current.llm_api_key
+            };
+            if !key.is_empty() {
+                sanitize_api_key(key)
+                    .map_err(|e| anyhow::anyhow!("stored {label} API key is invalid: {e}"))?;
+            }
+        }
         save_file_secrets(data_dir, &current)
     }
     #[cfg(not(target_os = "macos"))]
@@ -110,6 +123,34 @@ pub fn save_secrets(data_dir: &Path, secrets: &Secrets) -> Result<()> {
     }
 }
 
+/// Removes stored API keys (SEC-06: explicit clear/rotation path). On macOS
+/// the keys live in `secrets.json`; on Windows in Credential Manager. Returns
+/// an error if a delete failed so the UI can surface it.
+pub fn clear_secrets(data_dir: &Path, clear_audio: bool, clear_llm: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut current = load_file_secrets(data_dir);
+        if clear_audio {
+            current.audio_api_key.clear();
+        }
+        if clear_llm {
+            current.llm_api_key.clear();
+        }
+        return save_file_secrets(data_dir, &current);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = data_dir;
+        if clear_audio {
+            cred::delete(CRED_AUDIO)?;
+        }
+        if clear_llm {
+            cred::delete(CRED_LLM)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "macos")] // macOS keeps secrets in a file (no keyring service)
 fn load_file_secrets(data_dir: &Path) -> Secrets {
     std::fs::read(secrets_path(data_dir))
@@ -118,53 +159,101 @@ fn load_file_secrets(data_dir: &Path) -> Secrets {
         .unwrap_or_default()
 }
 
+/// Writes `secrets.json` with owner-only permissions from the moment the file
+/// is created (no post-write chmod race; SEC-06/SEC-14).
 #[cfg(target_os = "macos")] // macOS keeps secrets in a file (no keyring service)
 fn save_file_secrets(data_dir: &Path, secrets: &Secrets) -> Result<()> {
+    use std::io::Write;
     if let Some(parent) = secrets_path(data_dir).parent() {
         std::fs::create_dir_all(parent)?;
     }
     let path = secrets_path(data_dir);
-    std::fs::write(&path, serde_json::to_vec_pretty(secrets)?)?;
+    let bytes = serde_json::to_vec_pretty(secrets)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        // Tighten an existing file that was created with wider permissions.
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
 
-/// One-shot: copy leftover `secrets.json` into Credential Manager, then delete the file.
+/// One-shot: copy leftover `secrets.json` into Credential Manager, then delete
+/// the file. The file is removed only when every key it holds made it into
+/// Credential Manager; otherwise it stays so the next launch retries (SEC-06).
 #[cfg(not(target_os = "macos"))]
 fn migrate_file_secrets(data_dir: &Path) {
     let path = secrets_path(data_dir);
     let Ok(bytes) = std::fs::read(&path) else {
         return;
     };
-    if let Ok(file) = serde_json::from_slice::<Secrets>(&bytes) {
-        if cred::read(CRED_AUDIO).unwrap_or_default().is_empty()
-            && !file.audio_api_key.trim().is_empty()
-        {
-            let _ = cred::write(CRED_AUDIO, file.audio_api_key.trim());
-        }
-        if cred::read(CRED_LLM).unwrap_or_default().is_empty()
-            && !file.llm_api_key.trim().is_empty()
-        {
-            let _ = cred::write(CRED_LLM, file.llm_api_key.trim());
-        }
+    let Ok(file) = serde_json::from_slice::<Secrets>(&bytes) else {
+        // Not a valid secrets file: leave it alone rather than destroy data.
+        return;
+    };
+    let mut all_ok = true;
+    let audio = file.audio_api_key.trim();
+    if !audio.is_empty()
+        && cred::read(CRED_AUDIO).unwrap_or_default().is_empty()
+        && cred::write(CRED_AUDIO, audio).is_err()
+    {
+        all_ok = false;
     }
-    let _ = std::fs::remove_file(&path);
+    let llm = file.llm_api_key.trim();
+    if !llm.is_empty()
+        && cred::read(CRED_LLM).unwrap_or_default().is_empty()
+        && cred::write(CRED_LLM, llm).is_err()
+    {
+        all_ok = false;
+    }
+    if all_ok {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        log::warn!("could not migrate secrets.json to Credential Manager; keeping the file for retry");
+    }
 }
 
+/// Masks an API key for display: first 4 and last 4 characters. Uses char
+/// boundaries so a non-ASCII key never panics on a byte slice (REL-01/SEC-06).
 pub fn mask_key(key: &str) -> String {
     let t = key.trim();
-    if t.len() <= 8 {
-        return if t.is_empty() {
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() <= 8 {
+        return if chars.is_empty() {
             String::new()
         } else {
             "••••".into()
         };
     }
-    format!("{}…{}", &t[..4], &t[t.len() - 4..])
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Validates a key before storing: trimmed, non-empty, no control characters
+/// (newlines/tabs) and length-capped. Returns the trimmed key.
+pub fn sanitize_api_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("API key is empty".to_owned());
+    }
+    if key.chars().any(|c| c.is_control()) {
+        return Err("API key contains control characters".to_owned());
+    }
+    if key.chars().count() > 512 {
+        return Err("API key is too long".to_owned());
+    }
+    Ok(key.to_owned())
 }
 
 pub fn join_url(base: &str, path: &str) -> String {
@@ -261,7 +350,7 @@ pub fn system_prompt(preset: &str, custom: &str) -> String {
 pub fn openai_chat_body(model: &str, system: &str, user: &str, temperature: f32) -> Value {
     json!({
         "model": model,
-        "temperature": temperature,
+        "temperature": safe_temperature(temperature),
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user}
@@ -273,7 +362,7 @@ pub fn anthropic_body(model: &str, system: &str, user: &str, temperature: f32) -
     json!({
         "model": model,
         "max_tokens": 1024,
-        "temperature": temperature,
+        "temperature": safe_temperature(temperature),
         "system": system,
         "messages": [{"role": "user", "content": user}]
     })
@@ -350,9 +439,29 @@ fn extract_anthropic_text(v: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Hard upper bound on one blocking HTTP attempt (REL-09). `reqwest::blocking`
+/// computes `Instant::now() + timeout` and panics on overflow, and a huge
+/// timeout would hang the calling thread; every client is clamped to this.
+pub const MAX_TIMEOUT_MS: u64 = 120_000;
+pub const MIN_TIMEOUT_MS: u64 = 1_000;
+
+/// Clamps a request timeout into `MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS`.
+pub fn safe_timeout_ms(timeout_ms: u64) -> u64 {
+    timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+}
+
+/// Clamps a temperature to a finite value in `0.0..=2.0`.
+pub fn safe_temperature(temperature: f32) -> f32 {
+    if temperature.is_finite() {
+        temperature.clamp(0.0, 2.0)
+    } else {
+        0.2
+    }
+}
+
 fn client(timeout_ms: u64) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
-        .timeout(Duration::from_millis(timeout_ms.max(1000)))
+        .timeout(Duration::from_millis(safe_timeout_ms(timeout_ms)))
         .build()
         .context("http client")
 }
@@ -784,7 +893,25 @@ mod tests {
     #[test]
     fn masks_keys() {
         assert_eq!(mask_key(""), "");
+        assert_eq!(mask_key("   "), "");
+        assert_eq!(mask_key("short"), "••••");
+        assert_eq!(mask_key("12345678"), "••••");
         assert_eq!(mask_key("sk-abcdefghij"), "sk-a…ghij");
+        assert_eq!(mask_key("  123456789  "), "1234…6789");
+        // Multi-byte UTF-8 keys must not panic on byte slicing.
+        assert_eq!(mask_key("sk-абвгдежзий"), "sk-а…жзий");
+        assert_eq!(mask_key("🔑🔑🔑🔑🔑🔑🔑🔑🔑"), "🔑🔑🔑🔑…🔑🔑🔑🔑");
+    }
+
+    #[test]
+    fn sanitize_api_key_trims_and_rejects_control_chars() {
+        assert_eq!(sanitize_api_key("  sk-abc  ").unwrap(), "sk-abc");
+        assert!(sanitize_api_key("   ").is_err());
+        assert!(sanitize_api_key("sk-abc\ndef").is_err());
+        assert!(sanitize_api_key("sk-abc\u{7f}").is_err());
+        assert!(sanitize_api_key("sk-abc\tx").is_err());
+        assert!(sanitize_api_key(&"k".repeat(513)).is_err());
+        assert_eq!(sanitize_api_key(&"k".repeat(512)).unwrap().len(), 512);
     }
 
     #[test]
@@ -934,7 +1061,9 @@ mod tests {
         let _ = cred::delete(KEY);
         cred::write(KEY, "sk-test-secret").expect("keyring write");
         assert_eq!(cred::read(KEY).as_deref(), Some("sk-test-secret"));
-        assert!(cred::delete(KEY));
+        cred::delete(KEY).expect("keyring delete");
         assert_eq!(cred::read(KEY), None);
+        // Deleting a missing entry succeeds (idempotent clear).
+        cred::delete(KEY).expect("keyring delete missing");
     }
 }

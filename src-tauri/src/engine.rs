@@ -232,8 +232,9 @@ pub(crate) fn polish_cfg(settings: &Settings, data_dir: &Path) -> PolishCfg {
         llm_api_base: llm_base,
         llm_api_model: settings.llm_api_model.clone(),
         llm_api_key: secrets.llm_api_key,
-        llm_temperature: settings.llm_temperature,
-        llm_timeout_ms: settings.llm_timeout_ms,
+        // Defensive clamps for hand-edited settings.json (REL-09).
+        llm_temperature: polish::safe_temperature(settings.llm_temperature),
+        llm_timeout_ms: polish::safe_timeout_ms(settings.llm_timeout_ms),
         llm_preset: settings.llm_preset.clone(),
         llm_custom_prompt: settings.llm_custom_prompt.clone(),
         llm_enabled: settings.llm_enabled,
@@ -647,11 +648,11 @@ pub(crate) fn postprocess(
     let normalized = if wants_s1 {
         match input
             .s1_runtime
-            .ensure(&input.data_dir, input.polish.llm_timeout_ms.max(15_000))
+            .ensure(&input.data_dir, polish::safe_timeout_ms(input.polish.llm_timeout_ms).max(15_000))
             .and_then(|base| {
                 polish::polish_s1(
                     &base,
-                    input.polish.llm_timeout_ms.max(15_000),
+                    polish::safe_timeout_ms(input.polish.llm_timeout_ms).max(15_000),
                     &input.polish.s1_styling,
                     &input.polish.s1_structure,
                     &input.polish.s1_context,
