@@ -335,9 +335,6 @@ const ICO: Record<string, string> = {
   play: `<path d="m8 5 11 7-11 7V5z"/>`,
   pause: `<path d="M8 5h3v14H8zM13 5h3v14h-3z"/>`,
   file: `<path d="M7 3h8l5 5v13H7z"/><path d="M15 3v5h5"/>`,
-  warn: `<path d="M12 3 22 20H2z"/><path d="M12 9v5M12 17h.01"/>`,
-  download: `<path d="M12 4v12m-5-5 5 5 5-5M5 20h14"/>`,
-  x: `<path d="M6 6l12 12M18 6 6 18"/>`,
 };
 
 function ico(name: string): string {
@@ -436,6 +433,10 @@ const OVERLAY_EDGES: [string, string][] = [
   ["right", "Right"],
 ];
 
+const MODE_OPTIONS: [string, string][] = isMac
+  ? [["hold", "Hold key to talk, release to stop"], ["toggle", "Tap to start, tap to stop"], ["double_tap", "Double-tap to start, tap to stop"]]
+  : [["hold", "Hold to talk"], ["toggle", "Toggle"]];
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -499,15 +500,9 @@ function fmtClock(sec: number): string {
 }
 
 function fmtCompact(n: number): string {
-  if (n >= 1_000_000) {
-    const v = n / 1_000_000;
-    return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}M`;
-  }
-  if (n >= 1000) {
-    const v = n / 1000;
-    return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}K`;
-  }
-  return n.toLocaleString();
+  if (n < 1000) return n.toLocaleString();
+  const [v, suffix]: [number, string] = n >= 1_000_000 ? [n / 1_000_000, "M"] : [n / 1000, "K"];
+  return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}${suffix}`;
 }
 
 function fmtClockTime(ts: number): string {
@@ -798,20 +793,32 @@ function refineKeyLabel(key: string | undefined): string {
   return isMac ? key.replaceAll("Alt", "Option") : key;
 }
 
-function refineKeyOptions(current: string | undefined): [string, string][] {
-  const list: [string, string][] = REFINE_KEYS.map(([v, l]) => [v, l]);
+/** `<option>` tags for a value/label list, marking the saved value. */
+function optionTags(pairs: [string, string][], current: string | undefined): string {
+  return pairs
+    .map(([v, l]) => `<option value="${v}" ${current === v ? "selected" : ""}>${l}</option>`)
+    .join("");
+}
+
+/** A preset option list plus the saved value if it is not already listed. */
+function withCurrentOption(
+  preset: [string, string][],
+  current: string | undefined,
+  label: (value: string) => string,
+): [string, string][] {
+  const list: [string, string][] = preset.map(([v, l]) => [v, l]);
   if (current && !list.some(([v]) => v === current)) {
-    list.push([current, refineKeyLabel(current)]);
+    list.push([current, label(current)]);
   }
   return list;
 }
 
+function refineKeyOptions(current: string | undefined): [string, string][] {
+  return withCurrentOption(REFINE_KEYS, current, refineKeyLabel);
+}
+
 function hotkeySelectOptions(current: string | undefined): [string, string][] {
-  const list: [string, string][] = HOTKEYS.map(([v, l]) => [v, l]);
-  if (current && !list.some(([v]) => v === current)) {
-    list.push([current, talkKeyLabel(current)]);
-  }
-  return list;
+  return withCurrentOption(HOTKEYS, current, talkKeyLabel);
 }
 
 function talkKeyLabel(k: string): string {
@@ -1051,8 +1058,8 @@ function viewDictate(): string {
       • Copy last <code>${esc(settings?.copy_last_key ?? "Shift+Alt+X")}</code>
       • Refine selection <code>${esc(refineKeyLabel(settings?.refine_selection_key))}</code></p>
       <div class="level-meter" id="level-meter" ${status?.recording ? "" : "hidden"}><div id="level-fill" style="width:${Math.round(Math.min(livePeak, 1) * 100)}%"></div></div>
-      ${status?.recording ? `<div class="row" style="justify-content:center;margin-top:12px"><button class="danger-ghost small" id="cancel-rec">Cancel (Esc)</button></div>` : ""}
-      <div class="row" style="justify-content:center;margin-top:12px">
+      ${status?.recording ? `<div class="row centered"><button class="danger-ghost small" id="cancel-rec">Cancel (Esc)</button></div>` : ""}
+      <div class="row centered">
         <button class="ghost small" id="file-btn">${ico("file")} Transcribe audio file (WAV)</button>
       </div>
     </div>
@@ -1091,14 +1098,14 @@ function viewModels(): string {
       return `<div class="model-card${inUse ? " active" : ""}">
         <div class="model-top">
           <div><div class="model-name">${esc(m.name)}</div>
-          <div class="muted" style="font-size:12px">${esc(m.languages)} • ${esc(m.size_label)}</div></div>
+          <div class="muted tiny">${esc(m.languages)} • ${esc(m.size_label)}</div></div>
           <span class="badge ${m.engine}">${m.engine === "parakeet" ? "Parakeet" : "Whisper"}</span>
         </div>
         <div class="essence">${esc(m.essence)}</div>
         ${meter("Speed", m.speed)}${meter("Accuracy", m.accuracy)}
         ${progress}
         <div class="row">${action}
-          ${m.downloaded ? `<span class="muted" style="font-size:12px">on disk</span><button class="icon-btn" data-del-model="${m.id}" title="Delete model files">${ico("trash")}</button>` : ""}
+          ${m.downloaded ? `<span class="muted tiny">on disk</span><button class="icon-btn" data-del-model="${m.id}" title="Delete model files">${ico("trash")}</button>` : ""}
         </div>
       </div>`;
     })
@@ -1154,24 +1161,24 @@ function viewModels(): string {
           <div class="model-card${s1?.active ? " active" : ""}">
             <div class="model-top">
               <div><div class="model-name">${esc(s1?.name ?? "S1-mini by Superwhisper")}</div>
-              <div class="muted" style="font-size:12px">${esc(s1?.languages ?? "English-only")} • ${esc(s1?.size_label ?? "462 MB model + local runtime")}</div></div>
+              <div class="muted tiny">${esc(s1?.languages ?? "English-only")} • ${esc(s1?.size_label ?? "462 MB model + local runtime")}</div></div>
               <span class="badge s1">Text cleanup</span>
             </div>
             <div class="essence">Removes fillers and false starts, then fixes spelling, capitalization, punctuation, numbers, dates, and email formatting.</div>
             ${s1Progress ? `<div class="progress"><div id="dlbar-s1-mini" style="width:${s1Progress.pct ?? 0}%"></div></div><div class="dl-file" id="dlfile-s1-mini">${esc(s1Progress.file)}${s1Progress.pct != null ? ` — ${s1Progress.pct}%` : ""}</div>` : ""}
             <div class="row">
-              ${s1?.downloading ? `<button class="ghost small" data-cancel-dl="s1-mini">Cancel</button>` : !s1Ready ? `<button class="small" id="s1-install">Install model and runtime</button>` : `<span class="muted" style="font-size:12px">Ready on this device</span><button class="ghost small" id="s1-remove">Remove</button>`}
+              ${s1?.downloading ? `<button class="ghost small" data-cancel-dl="s1-mini">Cancel</button>` : !s1Ready ? `<button class="small" id="s1-install">Install model and runtime</button>` : `<span class="muted tiny">Ready on this device</span><button class="ghost small" id="s1-remove">Remove</button>`}
             </div>
           </div>
           <div class="provider-grid">
             <label class="field">Writing style<select id="s1-styling">
-              ${[["casual","Casual"],["semi-casual","Semi-casual"],["semi-formal","Semi-formal"],["formal","Formal"]].map(([v,l]) => `<option value="${v}" ${styling === v ? "selected" : ""}>${l}</option>`).join("")}
+              ${optionTags([["casual","Casual"],["semi-casual","Semi-casual"],["semi-formal","Semi-formal"],["formal","Formal"]], styling)}
             </select></label>
             <label class="field">Structure<select id="s1-structure">
-              ${[["prose","Prose"],["lists","Lists when appropriate"]].map(([v,l]) => `<option value="${v}" ${structure === v ? "selected" : ""}>${l}</option>`).join("")}
+              ${optionTags([["prose","Prose"],["lists","Lists when appropriate"]], structure)}
             </select></label>
             <label class="field">Context<select id="s1-context">
-              ${[["general","General"],["email","Email"]].map(([v,l]) => `<option value="${v}" ${context === v ? "selected" : ""}>${l}</option>`).join("")}
+              ${optionTags([["general","General"],["email","Email"]], context)}
             </select></label>
           </div>
           <div class="set-row">
@@ -1198,7 +1205,7 @@ function viewModels(): string {
             : ""
         }
         ${showConn ? `<div class="provider-grid">
-          <label class="field">Preset<select id="llm-preset">${presets.map(([v, l]) => `<option value="${v}" ${s?.llm_preset === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          <label class="field">Preset<select id="llm-preset">${optionTags(presets, s?.llm_preset)}</select></label>
           <label class="field span-all"><span class="field-head">Process prompt
             <button type="button" class="ghost small" id="llm-prompt-reset">Reset to default</button></span>
             <textarea id="llm-custom" rows="4" placeholder="${esc(DEFAULT_PROCESS_PROMPT)}">${esc(processPromptFor(s?.llm_preset ?? "clean", s?.llm_custom_prompt ?? ""))}</textarea>
@@ -1305,7 +1312,7 @@ function viewSetup(): string {
       ${permRow("microphone", "Microphone", "Capture your voice for dictation.", !!perms?.microphone)}
       ${permRow("accessibility", "Accessibility", "Fn talk key + paste Cmd+V. Look for DictFlow in the app list.", !!perms?.accessibility)}
       ${isMac ? permRow("input_monitoring", "Input Monitoring", "Stops the Globe key from opening the emoji panel while DictFlow is open.", !!perms?.input_monitoring) : ""}
-      ${perms?.talk_key_live ? `<p style="color:var(--green);margin:8px 0 0">Talk key is live — hold Fn to dictate.</p>` : perms?.accessibility ? `<p class="muted" style="margin:8px 0 0">Accessibility granted — attaching the talk key…</p>` : ""}
+      ${perms?.talk_key_live ? `<p class="talk-live">Talk key is live — hold Fn to dictate.</p>` : perms?.accessibility ? `<p class="talk-live muted">Accessibility granted — attaching the talk key…</p>` : ""}
     </div>` : "";
   return `
     <h1>Setup</h1>
@@ -1315,7 +1322,7 @@ function viewSetup(): string {
       ${micPermNote}
       <p class="muted">DictFlow captures from: <b>${esc(status?.audio_device ?? "none found")}</b>
       ${settings?.audio_device ? ` (preferred: ${esc(settings.audio_device)})` : isMac ? " (system default)" : " (Windows default)"}.</p>
-      <div class="row" style="margin-bottom:12px">
+      <div class="row spaced">
         <button class="ghost small" id="mic-use-default">${isMac ? "Use system default" : "Use Windows default"}</button>
         <button class="small" id="mic-refresh">Refresh devices</button>
         <button class="small" id="mic-open-settings">Open microphone settings</button>
@@ -1407,8 +1414,8 @@ function viewDictionary(): string {
     </div>
     <div class="card"><h3>Add ${dictTab === "snippet" ? "snippet" : "vocab"}</h3>
       <div class="add-form">
-        <label class="field">You say<input type="text" id="dict-trigger" placeholder="${dictTab === "snippet" ? "sign off" : "my email"}" style="min-width:180px"></label>
-        <label class="field">Inserted<input type="text" id="dict-repl" placeholder="${dictTab === "snippet" ? "Best regards, …" : "you@example.com"}" style="min-width:180px"></label>
+        <label class="field narrow">You say<input type="text" id="dict-trigger" placeholder="${dictTab === "snippet" ? "sign off" : "my email"}"></label>
+        <label class="field narrow">Inserted<input type="text" id="dict-repl" placeholder="${dictTab === "snippet" ? "Best regards, …" : "you@example.com"}"></label>
         <label class="check"><input type="checkbox" id="dict-ww" checked> Whole word</label>
         <button id="dict-add">Add</button>
       </div>
@@ -1615,44 +1622,23 @@ function viewSettings(): string {
           `<option value="${m.id}" ${!speech.online && m.id === settings!.model_id ? "selected" : ""}>${esc(m.name)} (${m.engine})${m.downloaded ? "" : " — not downloaded"}</option>`
       )
       .join("");
-  const langOpts = LANGUAGES.map(
-    ([v, l]) => `<option value="${v}" ${settings!.language === v ? "selected" : ""}>${l}</option>`
-  ).join("");
+  const langOpts = optionTags(LANGUAGES, settings!.language);
   const llmReady =
     settings.llm_backend !== "off" &&
     (settings.llm_backend !== "s1_mini" || settings.llm_enabled);
-  const cleanupOpts = CLEANUPS.map(
-    ([v, l]) => `<option value="${v}" ${settings!.cleanup === v ? "selected" : ""}>${l}</option>`
-  ).join("") +
+  const cleanupOpts = optionTags(CLEANUPS, settings!.cleanup) +
     `<option value="medium" ${settings.cleanup === "medium" ? "selected" : ""} ${llmReady ? "" : "disabled"}>Medium — LLM clean${llmReady ? "" : " (set Models → LLM)"}</option>
      <option value="high" ${settings.cleanup === "high" ? "selected" : ""} ${llmReady ? "" : "disabled"}>High — LLM professional${llmReady ? "" : " (set Models → LLM)"}</option>`;
-  const hotkeyOpts = hotkeySelectOptions(settings!.hotkey_key)
-    .map(([v, l]) => `<option value="${v}" ${settings!.hotkey_key === v ? "selected" : ""}>${l}</option>`)
-    .join("");
-  const modeOpts = (isMac
-    ? [["hold", "Hold key to talk, release to stop"], ["toggle", "Tap to start, tap to stop"], ["double_tap", "Double-tap to start, tap to stop"]]
-    : [["hold", "Hold to talk"], ["toggle", "Toggle"]]
-  ).map(([v, l]) => `<option value="${v}" ${settings!.recording_mode === v ? "selected" : ""}>${l}</option>`)
-    .join("");
+  const hotkeyOpts = optionTags(hotkeySelectOptions(settings!.hotkey_key), settings!.hotkey_key);
+  const modeOpts = optionTags(MODE_OPTIONS, settings!.recording_mode);
   const micOpts = `<option value="" ${!settings.audio_device ? "selected" : ""}>${isMac ? "System default" : "Windows default"}</option>` +
     (audioDevices ?? [])
       .map((d) => `<option value="${esc(d.name)}" ${settings!.audio_device === d.name ? "selected" : ""}>${esc(d.name)}${d.is_default ? " (default)" : ""}</option>`)
       .join("");
-  const edgeOpts = OVERLAY_EDGES.map(
-    ([v, l]) => `<option value="${v}" ${settings!.overlay_edge === v ? "selected" : ""}>${l}</option>`
-  ).join("");
-  const pasteOpts = UTILITY_KEYS.map(
-    ([v, l]) => `<option value="${v}" ${settings!.paste_last_key === v ? "selected" : ""}>${l}</option>`
-  ).join("");
-  const copyOpts = UTILITY_KEYS.map(
-    ([v, l]) => `<option value="${v}" ${settings!.copy_last_key === v ? "selected" : ""}>${l}</option>`
-  ).join("");
-  const refineOpts = refineKeyOptions(settings!.refine_selection_key)
-    .map(
-      ([v, l]) =>
-        `<option value="${v}" ${settings!.refine_selection_key === v ? "selected" : ""}>${l}</option>`
-    )
-    .join("");
+  const edgeOpts = optionTags(OVERLAY_EDGES, settings!.overlay_edge);
+  const pasteOpts = optionTags(UTILITY_KEYS, settings!.paste_last_key);
+  const copyOpts = optionTags(UTILITY_KEYS, settings!.copy_last_key);
+  const refineOpts = optionTags(refineKeyOptions(settings!.refine_selection_key), settings!.refine_selection_key);
   return `
     <h1>Settings</h1>
     <p class="page-sub">Everything stays on this PC. No accounts, no telemetry.</p>
@@ -1717,14 +1703,8 @@ function viewOnboard(): string {
   const rec = models.find((m) => m.id === recId);
   const recReady = Boolean(rec?.downloaded);
   const recDl = dlBars[recId];
-  const hotkeyOpts = hotkeySelectOptions(settings?.hotkey_key)
-    .map(([v, l]) => `<option value="${v}" ${settings?.hotkey_key === v ? "selected" : ""}>${l}</option>`)
-    .join("");
-  const modeOpts = (isMac
-    ? [["hold", "Hold key to talk, release to stop"], ["toggle", "Tap to start, tap to stop"], ["double_tap", "Double-tap to start, tap to stop"]]
-    : [["hold", "Hold to talk"], ["toggle", "Toggle"]]
-  ).map(([v, l]) => `<option value="${v}" ${settings?.recording_mode === v ? "selected" : ""}>${l}</option>`)
-    .join("");
+  const hotkeyOpts = optionTags(hotkeySelectOptions(settings?.hotkey_key), settings?.hotkey_key);
+  const modeOpts = optionTags(MODE_OPTIONS, settings?.recording_mode);
   const devices =
     audioDevices === null
       ? `<p class="muted">Click Refresh to list microphones.</p>`
@@ -1767,7 +1747,7 @@ function viewOnboard(): string {
         ${permRow("microphone", "Microphone", "Required to capture your voice.", !!perms?.microphone)}
         ${permRow("accessibility", "Accessibility", "Required for Fn and paste. DictFlow must appear in the Accessibility app list.", !!perms?.accessibility)}
         ${isMac ? permRow("input_monitoring", "Input Monitoring", "Required for Fn / Globe so macOS does not open the emoji panel.", !!perms?.input_monitoring) : ""}
-        ${perms?.talk_key_live ? `<p style="color:var(--green);margin:8px 0 0">Talk key is live. Continue when you are ready.</p>` : perms?.accessibility ? `<p class="muted" style="margin:8px 0 0">Accessibility granted — attaching the talk key…</p>` : ""}
+        ${perms?.talk_key_live ? `<p class="talk-live">Talk key is live. Continue when you are ready.</p>` : perms?.accessibility ? `<p class="talk-live muted">Accessibility granted — attaching the talk key…</p>` : ""}
       </div>`;
   } else if (onboardStep === "mictest") {
     const micHint = isMac
@@ -1776,7 +1756,7 @@ function viewOnboard(): string {
     body = `<h1>Microphone</h1>
       <p class="page-sub">${micHint}</p>
       <div class="card">
-        <div class="row" style="margin-bottom:12px">
+        <div class="row spaced">
           <button class="small" id="mic-refresh">Refresh devices</button>
           <button class="small" id="mic-open-settings">Open microphone settings</button>
           <button class="small" id="mic-test" ${micTesting ? "disabled" : ""}>${micTesting ? "Testing… speak now" : "Test microphone (1.5s)"}</button>

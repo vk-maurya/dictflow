@@ -282,27 +282,7 @@ pub const SILERO_MODEL_SHA256: &str =
 
 /// True when `path` is exactly the bundled Silero model.
 pub fn verify_silero_model(path: &Path) -> bool {
-    use sha2::{Digest, Sha256};
-    use std::io::Read as _;
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if meta.len() != SILERO_MODEL_BYTES {
-        return false;
-    }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut hash = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hash.update(&buf[..n]),
-            Err(_) => return false,
-        }
-    }
-    format!("{:x}", hash.finalize()) == SILERO_MODEL_SHA256
+    crate::fsutil::file_matches(path, SILERO_MODEL_BYTES, SILERO_MODEL_SHA256)
 }
 
 impl SileroPauseSource {
@@ -580,19 +560,19 @@ pub fn plan_cuts(samples: &[f32], rate: u32, cfg: SegmentCfg) -> Vec<Cut> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const R16: u32 = 16_000;
 
-    fn tone(secs: f64, rate: u32, amp: f32) -> Vec<f32> {
+    pub(crate) fn tone(secs: f64, rate: u32, amp: f32) -> Vec<f32> {
         let n = (secs * rate as f64) as usize;
         (0..n)
             .map(|i| amp * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / rate as f32).sin())
             .collect()
     }
 
-    fn quiet(secs: f64, rate: u32) -> Vec<f32> {
+    pub(crate) fn quiet(secs: f64, rate: u32) -> Vec<f32> {
         vec![0.0; (secs * rate as f64) as usize]
     }
 

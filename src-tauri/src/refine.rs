@@ -201,14 +201,14 @@ pub(crate) fn start(app: tauri::AppHandle) {
             s.refining = false;
             gate_leave(&s.refine_busy);
         }
-        let _ = app.emit("dictflow://refining", false);
+        let _ = app.emit(crate::events::REFINING, false);
         match result {
             Ok(Ok(())) => {}
             Ok(Err(notice)) => {
-                let _ = app.emit("dictflow://refine-notice", notice);
+                let _ = app.emit(crate::events::REFINE_NOTICE, notice);
             }
             Err(err) => {
-                let _ = app.emit("dictflow://refine-notice", Notice::error(err.to_string()));
+                let _ = app.emit(crate::events::REFINE_NOTICE, Notice::error(err.to_string()));
             }
         }
     });
@@ -257,7 +257,7 @@ fn blocking_refine(app: tauri::AppHandle) -> Result<(), Notice> {
     if let Ok(mut s) = app.state::<Mutex<AppState>>().lock() {
         s.refining = true;
     }
-    let _ = app.emit("dictflow://refining", true);
+    let _ = app.emit(crate::events::REFINING, true);
 
     let state_slot = app.state::<Mutex<AppState>>();
     let state = state_slot

@@ -359,20 +359,10 @@ impl SegmentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segmenter::tests::{quiet, tone};
     use crate::segmenter::EnergyPauseSource;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
-
-    fn tone(secs: f64, rate: u32) -> Vec<f32> {
-        let n = (secs * rate as f64) as usize;
-        (0..n)
-            .map(|i| 0.3 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / rate as f32).sin())
-            .collect()
-    }
-
-    fn quiet(secs: f64, rate: u32) -> Vec<f32> {
-        vec![0.0; (secs * rate as f64) as usize]
-    }
 
     fn stt_ok(text: &'static str) -> SttFn {
         Arc::new(move |_, _| Ok(text.to_owned()))
@@ -402,7 +392,7 @@ mod tests {
         });
         let mut w = SegmentWorker::spawn(stt);
         for _ in 0..3 {
-            w.enqueue(tone(1.0, SEGMENT_RATE), false);
+            w.enqueue(tone(1.0, SEGMENT_RATE, 0.3), false);
         }
         let res = w.finish();
         let texts: Vec<&str> = res.iter().map(text_of).collect();
@@ -421,8 +411,8 @@ mod tests {
         let mut w = SegmentWorker::spawn(stt);
         w.enqueue(quiet(2.0, SEGMENT_RATE), false); // silence
         w.enqueue(Vec::new(), false); // nothing at all
-        w.enqueue(tone(0.1, SEGMENT_RATE), false); // short but audible: maybe a last word
-        w.enqueue(tone(2.0, SEGMENT_RATE), false); // real
+        w.enqueue(tone(0.1, SEGMENT_RATE, 0.3), false); // short but audible: maybe a last word
+        w.enqueue(tone(2.0, SEGMENT_RATE, 0.3), false); // real
         let res = w.finish();
         assert_eq!(res[0].outcome, SegmentOutcome::Empty);
         assert_eq!(res[1].outcome, SegmentOutcome::Empty);
@@ -445,7 +435,7 @@ mod tests {
             let m = msg.to_owned();
             let stt: SttFn = Arc::new(move |_, _| Err(m.clone()));
             let mut w = SegmentWorker::spawn(stt);
-            w.enqueue(tone(1.0, SEGMENT_RATE), false);
+            w.enqueue(tone(1.0, SEGMENT_RATE, 0.3), false);
             let res = w.finish();
             assert_eq!(res[0].outcome, SegmentOutcome::Empty, "{msg}");
         }
@@ -471,7 +461,7 @@ mod tests {
             }
         });
         let mut w = SegmentWorker::spawn(stt);
-        w.enqueue(tone(1.0, SEGMENT_RATE), false);
+        w.enqueue(tone(1.0, SEGMENT_RATE, 0.3), false);
         let res = w.finish();
         assert_eq!(res[0].outcome, SegmentOutcome::Text("recovered".into()));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -491,7 +481,7 @@ mod tests {
         });
         let mut w = SegmentWorker::spawn(stt);
         for _ in 0..3 {
-            w.enqueue(tone(1.0, SEGMENT_RATE), false);
+            w.enqueue(tone(1.0, SEGMENT_RATE, 0.3), false);
         }
         let res = w.finish();
         // The failure of one segment does not stop the others.
@@ -517,11 +507,11 @@ mod tests {
             Ok("x".to_owned())
         });
         let mut w = SegmentWorker::spawn(stt);
-        w.enqueue(tone(1.0, SEGMENT_RATE), false);
+        w.enqueue(tone(1.0, SEGMENT_RATE, 0.3), false);
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         w.cancel();
         for _ in 0..5 {
-            w.enqueue(tone(1.0, SEGMENT_RATE), false);
+            w.enqueue(tone(1.0, SEGMENT_RATE, 0.3), false);
         }
         let res = w.finish();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -540,7 +530,7 @@ mod tests {
         });
         let mut w = SegmentWorker::spawn(stt);
         for _ in 0..4 {
-            w.enqueue(tone(1.0, SEGMENT_RATE), false);
+            w.enqueue(tone(1.0, SEGMENT_RATE, 0.3), false);
         }
         let t = Instant::now();
         drop(w);
@@ -619,10 +609,10 @@ mod tests {
         // 9.3 s speech + 0.7 s pause, repeated: 55 s.
         let mut out = Vec::new();
         for _ in 0..5 {
-            out.extend(tone(9.3, rate));
+            out.extend(tone(9.3, rate, 0.3));
             out.extend(quiet(0.7, rate));
         }
-        out.extend(tone(5.0, rate));
+        out.extend(tone(5.0, rate, 0.3));
         out
     }
 
@@ -693,7 +683,7 @@ mod tests {
     #[test]
     fn session_without_a_cut_returns_none() {
         let rate = 16_000u32;
-        let sig = tone(6.0, rate);
+        let sig = tone(6.0, rate, 0.3);
         let mut session = SegmentSession::new(
             rate,
             SegmentCfg::PARAKEET,

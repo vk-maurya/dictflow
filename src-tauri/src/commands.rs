@@ -18,6 +18,7 @@ use crate::audio::{
 use crate::devices;
 use crate::dictation::{last_text, spawn_record_ticker};
 use crate::engine::{polish_cfg, resolve_binary};
+use crate::fsutil::file_matches;
 use crate::hotkey::{
     apply_hotkey_registration, apply_utility_shortcuts, hotkey_vks, set_fn_mode,
     validate_refine_key, validate_utility_key,
@@ -198,7 +199,7 @@ async fn download_verified(
         if received.saturating_sub(last_emit) >= 256 * 1024 {
             last_emit = received;
             let _ = app.emit(
-                "dictflow://download-progress",
+                crate::events::DOWNLOAD_PROGRESS,
                 DownloadProgress {
                     model_id: model_id.to_owned(),
                     file: file.clone(),
@@ -230,29 +231,6 @@ async fn download_verified(
     }
     std::fs::rename(&part, dest).map_err(|e| format!("install {file}: {e}"))?;
     Ok(received)
-}
-
-fn file_matches(path: &Path, expected_bytes: u64, expected_sha256: &str) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() != expected_bytes {
-        return false;
-    }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    use std::io::Read as _;
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => hash.update(&buffer[..n]),
-            Err(_) => return false,
-        }
-    }
-    format!("{:x}", hash.finalize()) == expected_sha256
 }
 
 fn extract_runtime(archive: &Path, data_dir: &Path) -> Result<(), String> {
@@ -429,7 +407,7 @@ pub(crate) async fn download_text_model(
     state.lock().unwrap().downloading.remove(text_models::S1_ID);
     if result.is_ok() {
         let _ = app.emit(
-            "dictflow://download-progress",
+            crate::events::DOWNLOAD_PROGRESS,
             DownloadProgress {
                 model_id: text_models::S1_ID.to_owned(),
                 file: "done".to_owned(),
@@ -498,7 +476,7 @@ pub(crate) async fn download_model(
                 downloaded_mb += dest.metadata().map(|m| m.len()).unwrap_or(0) / 1_000_000;
                 continue;
             }
-            let _ = app.emit("dictflow://download", format!("downloading {}…", file.name));
+            let _ = app.emit(crate::events::DOWNLOAD, format!("downloading {}…", file.name));
             let resp = reqwest::get(&file.url).await.map_err(|e| e.to_string())?;
             if !resp.status().is_success() {
                 return Err(format!(
@@ -531,7 +509,7 @@ pub(crate) async fn download_model(
                 if received - last_emit >= 256 * 1024 {
                     last_emit = received;
                     let _ = app.emit(
-                        "dictflow://download-progress",
+                        crate::events::DOWNLOAD_PROGRESS,
                         DownloadProgress {
                             model_id: id.clone(),
                             file: file.name.clone(),
@@ -561,7 +539,7 @@ pub(crate) async fn download_model(
                 transcriber.preload(&id);
             }
             let _ = app.emit(
-                "dictflow://download-progress",
+                crate::events::DOWNLOAD_PROGRESS,
                 DownloadProgress {
                     model_id: id.clone(),
                     file: "done".to_owned(),
@@ -993,7 +971,7 @@ pub(crate) async fn test_audio_api(app: tauri::AppHandle) -> Result<String, Stri
         start_recording(&mut s).map_err(|e| e.to_string())?;
         (s.settings.clone(), s.data_dir.clone())
     };
-    let _ = app.emit("dictflow://recording", true);
+    let _ = app.emit(crate::events::RECORDING, true);
     spawn_record_ticker(app.clone());
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let wav = {
@@ -1005,7 +983,7 @@ pub(crate) async fn test_audio_api(app: tauri::AppHandle) -> Result<String, Stri
         let (wav, _) = stop_and_save_wav(&mut s).map_err(|e| e.to_string())?;
         wav
     };
-    let _ = app.emit("dictflow://recording", false);
+    let _ = app.emit(crate::events::RECORDING, false);
     let cfg = polish_cfg(&settings, &dir);
     let samples = match text::load_wav_mono_16k(&wav) {
         Ok(s) => s,
@@ -1327,30 +1305,4 @@ pub(crate) fn delete_model(
         s.save_settings();
     }
     Ok(format!("deleted {}", entry.name))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn verifies_size_and_sha256_together() {
-        let path = std::env::temp_dir().join(format!(
-            "dictflow-hash-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, b"abc").unwrap();
-        assert!(file_matches(
-            &path,
-            3,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        ));
-        assert!(!file_matches(&path, 4, ""));
-        assert!(!file_matches(&path, 3, "bad"));
-        let _ = std::fs::remove_file(path);
-    }
 }

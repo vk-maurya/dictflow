@@ -142,7 +142,7 @@ pub fn spawn_overlay_hover_watch(app: &tauri::AppHandle) {
             let now = crate::tray::pointer_on_pill(hovering);
             if now != hovering {
                 hovering = now;
-                let _ = app.emit_to("overlay", "dictflow://overlay-hover", now);
+                let _ = app.emit_to("overlay", crate::events::OVERLAY_HOVER, now);
             }
         }
     });

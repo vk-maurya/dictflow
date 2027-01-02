@@ -10,8 +10,8 @@ use tauri::{Emitter, Manager, State};
 use crate::audio::{finish_recording, start_recording, stop_and_save_wav};
 use crate::devices;
 use crate::engine::{
-    polish_cfg, run_file_transcription, run_segmented, run_transcription, segment_stt, SttSettings,
-    TranscribeInput,
+    polish_cfg, run_file_transcription, run_segmented, run_transcription, segment_stt,
+    SttSettings, TranscribeInput, TranscriptResult,
 };
 use crate::overlay;
 use crate::paste::{paste_target_for, paste_text, remember_paste_target};
@@ -53,7 +53,7 @@ pub(crate) fn set_transcribing(app: &tauri::AppHandle, on: bool) {
     if let Ok(mut s) = app.state::<Mutex<AppState>>().lock() {
         s.transcribing = on;
     }
-    let _ = app.emit("dictflow://transcribing", on);
+    let _ = app.emit(crate::events::TRANSCRIBING, on);
 }
 
 pub(crate) fn emit_device_fallback(
@@ -63,7 +63,7 @@ pub(crate) fn emit_device_fallback(
 ) {
     if choice.fell_back {
         let _ = app.emit(
-            "dictflow://device-fallback",
+            crate::events::DEVICE_FALLBACK,
             DeviceFallback {
                 from: preferred.unwrap_or("").to_owned(),
                 to: choice.name.clone(),
@@ -104,7 +104,7 @@ pub(crate) fn spawn_record_ticker(app: tauri::AppHandle) {
             };
             let (level, bins, elapsed, stream_err, cap) = snap;
             let _ = app.emit(
-                "dictflow://level",
+                crate::events::LEVEL,
                 LevelEvent {
                     peak: level.peak,
                     rms: level.rms,
@@ -119,9 +119,9 @@ pub(crate) fn spawn_record_ticker(app: tauri::AppHandle) {
                         let _ = cancel_recording(&mut guard);
                     }
                 }
-                let _ = app.emit("dictflow://recording", false);
+                let _ = app.emit(crate::events::RECORDING, false);
                 let _ = app.emit(
-                    "dictflow://device-fallback",
+                    crate::events::DEVICE_FALLBACK,
                     DeviceFallback {
                         from: String::new(),
                         to: "stream error — take discarded".to_owned(),
@@ -132,7 +132,7 @@ pub(crate) fn spawn_record_ticker(app: tauri::AppHandle) {
             match session::session_tick(elapsed, warned, cap) {
                 session::SessionTick::Warn => {
                     warned = true;
-                    let _ = app.emit("dictflow://session-warn", ());
+                    let _ = app.emit(crate::events::SESSION_WARN, ());
                 }
                 session::SessionTick::Cap => {
                     let st: State<'_, Mutex<AppState>> = app.state();
@@ -295,9 +295,51 @@ pub(crate) fn cancel_dictation(
     cancel_recording(&mut s).map_err(|e| e.to_string())?;
     s.transcribing = false;
     drop(s);
-    let _ = app.emit("dictflow://recording", false);
-    let _ = app.emit("dictflow://transcribing", false);
+    let _ = app.emit(crate::events::RECORDING, false);
+    let _ = app.emit(crate::events::TRANSCRIBING, false);
     Ok("cancelled".to_owned())
+}
+
+/// Snapshot the settings the transcription pipeline needs for `wav_path`.
+fn transcribe_input(s: &AppState, wav_path: PathBuf) -> TranscribeInput {
+    TranscribeInput {
+        wav_path,
+        model_id: s.settings.model_id.clone(),
+        language: s.settings.language.clone(),
+        cleanup: s.settings.cleanup.clone(),
+        translate: s.settings.translate,
+        data_dir: s.data_dir.clone(),
+        dictionary: text::load_dictionary(&s.data_dir),
+        polish: polish_cfg(&s.settings, &s.data_dir),
+        s1_runtime: s.s1_runtime.clone(),
+    }
+}
+
+/// Unwrap a `spawn_blocking` transcription task: stop the transcribing flag,
+/// remove the take's WAV on blank audio, and announce any cleanup fallback.
+/// The caller decides what to do with an empty transcript.
+fn finish_transcribe_task(
+    app: &tauri::AppHandle,
+    wav_path: &Path,
+    result: Result<anyhow::Result<TranscriptResult>, tokio::task::JoinError>,
+) -> Result<TranscriptResult, String> {
+    set_transcribing(app, false);
+    let result = result
+        .map_err(|e| format!("transcription task failed: {e}"))
+        .and_then(|r| r.map_err(|e| format!("{e:#}")));
+    let result = match result {
+        Ok(result) => result,
+        Err(e) => {
+            if devices::is_blank_audio_error(&e) {
+                let _ = std::fs::remove_file(wav_path);
+            }
+            return Err(e);
+        }
+    };
+    if let Some(note) = &result.cleanup_note {
+        let _ = app.emit(crate::events::CLEANUP_FALLBACK, note.clone());
+    }
+    Ok(result)
 }
 
 pub(crate) fn last_text(state: &AppState) -> Option<String> {
@@ -324,7 +366,7 @@ pub(crate) async fn toggle_recording(
         s.hotkey_owned = false;
         drop(s);
         emit_device_fallback(&app, preferred.as_deref(), &choice);
-        let _ = app.emit("dictflow://recording", true);
+        let _ = app.emit(crate::events::RECORDING, true);
         spawn_record_ticker(app.clone());
         return Ok("recording… press hotkey again to transcribe".to_owned());
     }
@@ -344,21 +386,10 @@ pub(crate) async fn stop_transcribe(
         let take = finish_recording(&mut s).map_err(|e| e.to_string())?;
         let (wav, duration_secs, segments) = (take.wav_path, take.duration_secs, take.segments);
         s.transcribing = true;
-        let model_id = s.settings.model_id.clone();
         let history_model = active_speech_id(&s.settings);
         let cleanup = s.settings.cleanup.clone();
         let audio = wav.display().to_string();
-        let input = TranscribeInput {
-            wav_path: wav,
-            model_id: model_id.clone(),
-            language: s.settings.language.clone(),
-            cleanup: cleanup.clone(),
-            translate: s.settings.translate,
-            data_dir: s.data_dir.clone(),
-            dictionary: text::load_dictionary(&s.data_dir),
-            polish: polish_cfg(&s.settings, &s.data_dir),
-            s1_runtime: s.s1_runtime.clone(),
-        };
+        let input = transcribe_input(&s, wav);
         (
             input,
             s.transcriber.clone(),
@@ -370,7 +401,7 @@ pub(crate) async fn stop_transcribe(
         )
     };
     set_transcribing(app, true);
-    let _ = app.emit("dictflow://recording", false);
+    let _ = app.emit(crate::events::RECORDING, false);
 
     // STT + post-processing can take seconds (model load, inference) — keep it
     // off the async runtime. A segmented take only has its tail left to decode.
@@ -380,20 +411,7 @@ pub(crate) async fn stop_transcribe(
         None => run_transcription(&input, &parakeet),
     })
     .await;
-    set_transcribing(app, false);
-    let result = result
-        .map_err(|e| format!("transcription task failed: {e}"))
-        .and_then(|r| r.map_err(|e| format!("{e:#}")));
-    if let Err(e) = &result {
-        if devices::is_blank_audio_error(e) {
-            let _ = std::fs::remove_file(&wav_for_cleanup);
-        }
-        return Err(e.clone());
-    }
-    let result = result.unwrap();
-    if let Some(note) = &result.cleanup_note {
-        let _ = app.emit("dictflow://cleanup-fallback", note.clone());
-    }
+    let result = finish_transcribe_task(app, &wav_for_cleanup, result)?;
     let text = result.text.clone();
     if text.is_empty() {
         let _ = std::fs::remove_file(&wav_for_cleanup);
@@ -413,8 +431,8 @@ pub(crate) async fn stop_transcribe(
         });
         (s.settings.auto_paste, s.paste_target)
     };
-    let _ = app.emit("dictflow://history-updated", ());
-    let _ = app.emit("dictflow://committed", committed(text.clone()));
+    let _ = app.emit(crate::events::HISTORY_UPDATED, ());
+    let _ = app.emit(crate::events::COMMITTED, committed(text.clone()));
 
     if !auto_paste {
         return Ok(format!(
@@ -458,7 +476,7 @@ pub(crate) async fn transcribe_file(
             .unwrap_or(0);
         dir.join(format!("file-{stamp}.wav"))
     };
-    let _ = app.emit("dictflow://transcribing", true);
+    let _ = app.emit(crate::events::TRANSCRIBING, true);
     // Copy into our recordings folder: playback keeps working if the original
     // moves, and the webview can load it back by file name.
     if let Err(error) = std::fs::copy(&path, &owned) {
@@ -471,17 +489,7 @@ pub(crate) async fn transcribe_file(
             .settings
             .segment_dictation
             .then(|| SttSettings::from_settings(&s.settings, &s.data_dir).segment_cfg());
-        let input = TranscribeInput {
-            wav_path: owned.clone(),
-            model_id: s.settings.model_id.clone(),
-            language: s.settings.language.clone(),
-            cleanup: s.settings.cleanup.clone(),
-            translate: s.settings.translate,
-            data_dir: s.data_dir.clone(),
-            dictionary: text::load_dictionary(&s.data_dir),
-            polish: polish_cfg(&s.settings, &s.data_dir),
-            s1_runtime: s.s1_runtime.clone(),
-        };
+        let input = transcribe_input(&s, owned.clone());
         (
             input,
             s.transcriber.clone(),
@@ -493,20 +501,7 @@ pub(crate) async fn transcribe_file(
     let result =
         tokio::task::spawn_blocking(move || run_file_transcription(&input, &parakeet, segmenting))
             .await;
-    set_transcribing(&app, false);
-    let result = result
-        .map_err(|e| format!("transcription task failed: {e}"))
-        .and_then(|r| r.map_err(|e| format!("{e:#}")));
-    if let Err(e) = &result {
-        if devices::is_blank_audio_error(e) {
-            let _ = std::fs::remove_file(&owned);
-        }
-        return Err(e.clone());
-    }
-    let result = result.unwrap();
-    if let Some(note) = &result.cleanup_note {
-        let _ = app.emit("dictflow://cleanup-fallback", note.clone());
-    }
+    let result = finish_transcribe_task(&app, &owned, result)?;
     if result.text.is_empty() {
         let _ = std::fs::remove_file(&owned);
         return Ok("nothing to save after cleanup".to_owned());
@@ -525,46 +520,16 @@ pub(crate) async fn transcribe_file(
             cleanup,
         });
     }
-    let _ = app.emit("dictflow://history-updated", ());
-    let _ = app.emit("dictflow://committed", committed(result.text.clone()));
+    let _ = app.emit(crate::events::HISTORY_UPDATED, ());
+    let _ = app.emit(crate::events::COMMITTED, committed(result.text.clone()));
     Ok(result.text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Transcriber;
-    use crate::settings::{NewHistory, Settings};
-    use crate::stats::UsageStats;
-    use std::collections::HashMap;
-
-    fn test_state() -> AppState {
-        let dir = std::env::temp_dir().join(format!(
-            "dictflow-cancel-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        AppState {
-            recording: false,
-            transcribing: false,
-            hotkey_owned: false,
-            active: None,
-            settings: Settings::default(),
-            history: Vec::new(),
-            stats: UsageStats::default(),
-            downloading: HashMap::new(),
-            utility_shortcuts: Vec::new(),
-            refine_busy: std::sync::atomic::AtomicBool::new(false),
-            refining: false,
-            data_dir: dir,
-            transcriber: Transcriber::spawn(std::env::temp_dir()),
-            s1_runtime: crate::s1_runtime::S1Runtime::new(),
-            paste_target: None,
-        }
-    }
+    use crate::settings::NewHistory;
+    use crate::state::test_state;
 
     #[test]
     fn cancel_does_not_touch_stats() {

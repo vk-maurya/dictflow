@@ -204,7 +204,9 @@ pub(crate) fn spec_to_shortcut(spec: &shortcuts::ShortcutSpec) -> Result<Shortcu
     Ok(Shortcut::new(Some(mods), code))
 }
 
-pub(crate) fn validate_utility_key(raw: &str, other: &str) -> Result<shortcuts::ShortcutSpec, String> {
+/// Parse a utility shortcut and enforce the shared rules: needs a modifier,
+/// must not steal the talk combo.
+fn parse_safe_utility(raw: &str) -> Result<shortcuts::ShortcutSpec, String> {
     let spec = shortcuts::parse_shortcut(raw)?;
     if !shortcuts::is_safe_utility(&spec) {
         return Err(format!("{raw} needs a modifier so it does not steal typing"));
@@ -212,6 +214,11 @@ pub(crate) fn validate_utility_key(raw: &str, other: &str) -> Result<shortcuts::
     if shortcuts::is_talk_combo(&spec) {
         return Err("that combo is reserved for the talk key".to_owned());
     }
+    Ok(spec)
+}
+
+pub(crate) fn validate_utility_key(raw: &str, other: &str) -> Result<shortcuts::ShortcutSpec, String> {
+    let spec = parse_safe_utility(raw)?;
     if raw.eq_ignore_ascii_case(other) {
         return Err("paste-last and copy-last must be different".to_owned());
     }
@@ -222,14 +229,7 @@ pub(crate) fn validate_refine_key(raw: &str, others: &[&str]) -> Result<String, 
     if shortcuts::is_refine_off(raw) {
         return Ok("Off".to_owned());
     }
-    let spec = shortcuts::parse_shortcut(raw)?;
-    if !shortcuts::is_safe_utility(&spec) {
-        return Err(format!("{raw} needs a modifier so it does not steal typing"));
-    }
-    if shortcuts::is_talk_combo(&spec) {
-        return Err("that combo is reserved for the talk key".to_owned());
-    }
-    let formatted = shortcuts::format_shortcut(&spec);
+    let formatted = shortcuts::format_shortcut(&parse_safe_utility(raw)?);
     for other in others {
         if formatted.eq_ignore_ascii_case(other.trim()) {
             return Err("refine selection must differ from paste-last and copy-last".to_owned());
