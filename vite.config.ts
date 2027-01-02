@@ -7,6 +7,9 @@ const root = fileURLToPath(new URL(".", import.meta.url));
 export default defineConfig({
   clearScreen: false,
   server: {
+    // Keep in sync with `build.devUrl` and the HMR websocket origin
+    // (`ws://localhost:1420`) in `src-tauri/tauri.conf.json` `app.security.devCsp`;
+    // changing the port here requires updating both there.
     port: 1420,
     strictPort: true,
     watch: {

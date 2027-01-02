@@ -1007,15 +1007,28 @@ async function transcribeFile(): Promise<void> {
 // Rendering
 // ---------------------------------------------------------------------------
 
+/** Maps a 0–100 percentage to a generated .w-N / .h-N step class (see style.css). */
+function pctClass(axis: "w" | "h", pct: number): string {
+  return `${axis}-${Math.max(0, Math.min(100, Math.round(pct)))}`;
+}
+
+/** Swaps the width step class on a progress bar (live updates; no inline style). */
+function setPctClass(el: HTMLElement, pct: number): void {
+  for (const c of Array.from(el.classList)) {
+    if (/^w-\d+$/.test(c)) el.classList.remove(c);
+  }
+  el.classList.add(pctClass("w", pct));
+}
+
 function meter(label: string, value: number): string {
-  return `<div class="meter"><span class="lbl">${label}</span><div class="bar"><div style="width:${Math.round(value * 10)}%"></div></div><span>${value.toFixed(1)}</span></div>`;
+  return `<div class="meter"><span class="lbl">${label}</span><div class="bar"><div class="${pctClass("w", value * 10)}"></div></div><span>${value.toFixed(1)}</span></div>`;
 }
 
 function viewDictate(): string {
   const speech = activeSpeech();
   const last = lastResult
     ? `<div class="card"><h3>Last result</h3><div class="result-box">${esc(lastResult)}</div>
-       <div class="row" style="margin-top:10px"><button class="ghost small" id="copy-last">Copy</button></div></div>`
+       <div class="row mt-10"><button class="ghost small" id="copy-last">Copy</button></div></div>`
     : "";
   const warn =
     !speech.ready
@@ -1057,7 +1070,7 @@ function viewDictate(): string {
       • Paste last <code>${esc(settings?.paste_last_key ?? "Shift+Alt+Z")}</code>
       • Copy last <code>${esc(settings?.copy_last_key ?? "Shift+Alt+X")}</code>
       • Refine selection <code>${esc(refineKeyLabel(settings?.refine_selection_key))}</code></p>
-      <div class="level-meter" id="level-meter" ${status?.recording ? "" : "hidden"}><div id="level-fill" style="width:${Math.round(Math.min(livePeak, 1) * 100)}%"></div></div>
+      <div class="level-meter" id="level-meter" ${status?.recording ? "" : "hidden"}><div id="level-fill" class="${pctClass("w", Math.min(livePeak, 1) * 100)}"></div></div>
       ${status?.recording ? `<div class="row centered"><button class="danger-ghost small" id="cancel-rec">Cancel (Esc)</button></div>` : ""}
       <div class="row centered">
         <button class="ghost small" id="file-btn">${ico("file")} Transcribe audio file (WAV)</button>
@@ -1090,7 +1103,7 @@ function viewModels(): string {
               ? `<button class="small" data-dl="${m.id}">Download</button>`
               : `<button class="small" data-use="${m.id}">Use</button>`;
       const progress = dl
-        ? `<div class="progress"><div id="dlbar-${m.id}" style="width:${dl.pct ?? 0}%"></div></div>
+        ? `<div class="progress"><div id="dlbar-${m.id}" class="${pctClass("w", dl.pct ?? 0)}"></div></div>
            <div class="dl-file" id="dlfile-${m.id}">${esc(dl.file)}${
              dl.pct != null ? ` — ${dl.pct}%` : ""
            }</div>`
@@ -1165,7 +1178,7 @@ function viewModels(): string {
               <span class="badge s1">Text cleanup</span>
             </div>
             <div class="essence">Removes fillers and false starts, then fixes spelling, capitalization, punctuation, numbers, dates, and email formatting.</div>
-            ${s1Progress ? `<div class="progress"><div id="dlbar-s1-mini" style="width:${s1Progress.pct ?? 0}%"></div></div><div class="dl-file" id="dlfile-s1-mini">${esc(s1Progress.file)}${s1Progress.pct != null ? ` — ${s1Progress.pct}%` : ""}</div>` : ""}
+            ${s1Progress ? `<div class="progress"><div id="dlbar-s1-mini" class="${pctClass("w", s1Progress.pct ?? 0)}"></div></div><div class="dl-file" id="dlfile-s1-mini">${esc(s1Progress.file)}${s1Progress.pct != null ? ` — ${s1Progress.pct}%` : ""}</div>` : ""}
             <div class="row">
               ${s1?.downloading ? `<button class="ghost small" data-cancel-dl="s1-mini">Cancel</button>` : !s1Ready ? `<button class="small" id="s1-install">Install model and runtime</button>` : `<span class="muted tiny">Ready on this device</span><button class="ghost small" id="s1-remove">Remove</button>`}
             </div>
@@ -1291,10 +1304,10 @@ function viewSetup(): string {
   const verdict = !micTest
     ? ""
     : !micTest.callbacks
-      ? `<p style="color:var(--amber)">Stream opened on <b>${esc(micTest.device)}</b> but zero audio frames arrived. Likely: another app holds the mic exclusively (quit voice apps, retest), or the default endpoint is dead — pick a working mic in ${soundSettingsLabel}.</p>`
+      ? `<p class="text-amber">Stream opened on <b>${esc(micTest.device)}</b> but zero audio frames arrived. Likely: another app holds the mic exclusively (quit voice apps, retest), or the default endpoint is dead — pick a working mic in ${soundSettingsLabel}.</p>`
       : micTest.peak > 0.02
-        ? `<p style="color:var(--green)">Microphone working — <b>${esc(micTest.device)}</b> at ${(micTest.sample_rate / 1000).toFixed(1)} kHz, peak ${(micTest.peak * 100).toFixed(0)}% over ${micTest.duration_secs.toFixed(1)}s.</p>`
-        : `<p style="color:var(--amber)">Frames arrive from <b>${esc(micTest.device)}</b> but only silence (peak ${(micTest.peak * 100).toFixed(1)}%) — unmute the mic and raise its input level in ${soundSettingsLabel}.</p>`;
+        ? `<p class="text-green">Microphone working — <b>${esc(micTest.device)}</b> at ${(micTest.sample_rate / 1000).toFixed(1)} kHz, peak ${(micTest.peak * 100).toFixed(0)}% over ${micTest.duration_secs.toFixed(1)}s.</p>`
+        : `<p class="text-amber">Frames arrive from <b>${esc(micTest.device)}</b> but only silence (peak ${(micTest.peak * 100).toFixed(1)}%) — unmute the mic and raise its input level in ${soundSettingsLabel}.</p>`;
   const speech = activeSpeech();
   const modelOk = speech.ready;
   const micPermNote = isMac
@@ -1349,7 +1362,7 @@ function viewHistory(): string {
     <h1>History</h1>
     <p class="page-sub">${history.length} dictation${history.length === 1 ? "" : "s"} stored on this device only.</p>
     <div class="card"><div class="row">
-      <input type="text" id="hist-q" placeholder="Search transcripts…" value="${esc(historyQuery)}" style="flex:1;min-width:200px">
+      <input type="text" id="hist-q" placeholder="Search transcripts…" value="${esc(historyQuery)}" class="hist-search">
       <button class="danger-ghost small" id="hist-clear">Clear all</button>
     </div></div>
     <div id="hist-list"></div>`;
@@ -1460,7 +1473,7 @@ function weekChart(days: number): string {
       const tip = `${label}: ${fmtConsumed(vals[i])}, ${words[i].toLocaleString()} words`;
       return `<div class="bar-col" title="${esc(tip)}">
         <div class="bar-count">${words[i] ? words[i].toLocaleString() : ""}</div>
-        <div class="bar-track"><div class="bar-fill" style="height:${vals[i] > 0 ? Math.max(h, 8) : 0}%"></div></div>
+        <div class="bar-track"><div class="bar-fill ${pctClass("h", vals[i] > 0 ? Math.max(h, 8) : 0)}"></div></div>
         <div class="bar-day">${days > 7 ? k.slice(8) : label}</div>
       </div>`;
     })
@@ -1487,7 +1500,7 @@ function heatmapHtml(): string {
       `<span class="heat-cell${lvl >= 0 ? ` b${lvl}` : " future"}${glow ? " streak" : ""}" title="${esc(title)}"></span>`
     );
   }
-  return `<div class="heat" style="grid-template-rows:repeat(7,12px)">${cells.join("")}</div>
+  return `<div class="heat">${cells.join("")}</div>
     <div class="heat-legend">
       <span>Less</span>
       <span class="heat-cell b0"></span><span class="heat-cell b1"></span>
@@ -1718,8 +1731,8 @@ function viewOnboard(): string {
   const verdict = !micTest
     ? ""
     : micTest.peak > 0.02
-      ? `<p style="color:var(--green)">Heard you on <b>${esc(micTest.device)}</b>.</p>`
-      : `<p style="color:var(--amber)">Mic opened but peak was low — unmute and try again.</p>`;
+      ? `<p class="text-green">Heard you on <b>${esc(micTest.device)}</b>.</p>`
+      : `<p class="text-amber">Mic opened but peak was low — unmute and try again.</p>`;
   let body = "";
   if (onboardStep === "welcome") {
     body = `<h1>Welcome to DictFlow</h1>
@@ -1765,7 +1778,7 @@ function viewOnboard(): string {
       </div>`;
   } else {
     const progress = recDl
-      ? `<div class="progress"><div id="dlbar-${recId}" style="width:${recDl.pct ?? 0}%"></div></div>
+      ? `<div class="progress"><div id="dlbar-${recId}" class="${pctClass("w", recDl.pct ?? 0)}"></div></div>
          <div class="dl-file">${esc(recDl.file)}${recDl.pct != null ? ` — ${recDl.pct}%` : ""}</div>`
       : "";
     body = `<h1>Speech model</h1>
@@ -1774,7 +1787,7 @@ function viewOnboard(): string {
         <div class="model-name">${esc(rec?.name ?? recId)}</div>
         <p class="muted">${esc(rec?.essence ?? "Best all-rounder")} • ${esc(rec?.size_label ?? "~670 MB")}</p>
         ${progress}
-        <div class="row" style="margin-top:12px">
+        <div class="row mt-12">
           ${recReady ? `<span class="muted">Ready on disk.</span>` : recDl
             ? `<button class="ghost small" data-cancel-dl="${recId}">Cancel</button>`
             : `<button class="small" data-dl="${recId}">Download recommended</button>`}
@@ -2421,7 +2434,7 @@ async function boot(): Promise<void> {
     const pct = p.total ? Math.round((p.received / p.total) * 100) : null;
     dlBars[p.model_id] = { file: p.file, pct };
     const bar = document.getElementById(`dlbar-${p.model_id}`);
-    if (bar && pct !== null) bar.style.width = `${pct}%`;
+    if (bar && pct !== null) setPctClass(bar, pct);
     const lbl = document.getElementById(`dlfile-${p.model_id}`);
     if (lbl) lbl.textContent = `${p.file}${pct !== null ? ` — ${pct}%` : ""}`;
     if ((view === "models" || view === "onboard") && !bar) renderView();
@@ -2433,7 +2446,7 @@ async function boot(): Promise<void> {
   await listen<{ peak: number; rms: number }>("dictflow://level", (e) => {
     livePeak = e.payload.peak;
     const fill = document.getElementById("level-fill");
-    if (fill) fill.style.width = `${Math.round(Math.min(livePeak, 1) * 100)}%`;
+    if (fill) setPctClass(fill, Math.min(livePeak, 1) * 100);
   });
   await listen<{ text: string; chip_ms?: number }>("dictflow://committed", (e) => {
     lastResult = e.payload.text;
