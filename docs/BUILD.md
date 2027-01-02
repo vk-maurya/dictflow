@@ -67,7 +67,7 @@ All user data (settings, models, history) lives in:
 
 ### macOS permissions
 
-DictFlow needs two macOS permissions (same pair SpeakType uses). The app prompts during onboarding:
+DictFlow needs two macOS permissions. The app prompts during onboarding:
 
 | Permission | Why | How to grant |
 |------------|-----|--------------|
@@ -148,7 +148,7 @@ All user data (settings, models, history) lives in:
 %APPDATA%\com.dictflow.app\dictflow\
 ```
 
-Logs: `%APPDATA%\com.dictflow.app\dictflow\logs\`
+Logs: `%LOCALAPPDATA%\com.dictflow.app\logs\dictflow.log` (tauri-plugin-log's platform log dir, not the data directory).
 
 ### Notes
 

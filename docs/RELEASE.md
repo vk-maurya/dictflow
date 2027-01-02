@@ -40,8 +40,11 @@ Both artifacts are unsigned, so SmartScreen may warn.
 6. Paste the `CHANGELOG.md` entry into the draft release notes, smoke-check,
    then **Publish**.
 
-`Settings → About → Check for updates` reads the latest *published* release
-from `vk-maurya/dictflow`. Drafts do not count.
+`Settings → About → Check for updates` is not wired to a repository yet:
+`UPDATE_CHECK_REPO` in `src-tauri/src/commands.rs` is `None`, so the button
+reports "not configured". Once it is set to `"owner/repo"`, it reads the
+latest *published* release from that repo (drafts do not count); the frontend
+is unchanged.
 
 ## Local build (optional, no tag)
 

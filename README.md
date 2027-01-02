@@ -104,14 +104,22 @@ bash scripts/build-macos.sh
 
 ```
 src/                 # Web UI (TypeScript + Vite, no framework)
+  main.ts            # dashboard window (all views)
+  overlay.ts         # floating pill window
 src-tauri/           # Rust backend (Tauri v2)
-  src/main.rs        # state, commands, hotkeys, tray
+  src/main.rs        # app setup, plugins, talk-key loop (no commands)
+  src/commands.rs    # Tauri command handlers (most of the IPC surface)
+  src/state.rs       # AppState (settings, history, stats, active recording)
+  src/dictation.rs   # start/stop, transcribe, history, paste
+  src/engine.rs      # STT routing + text pipeline (postprocess)
   src/models.rs      # model catalog (both engines)
-  src/text.rs        # offline text pipeline (dictionary, cleanup, punctuation)
 assets/              # screenshot, logo source (logo-512.png)
-scripts/             # build-windows.ps1, package-portable.ps1, clean-dev.ps1
+scripts/             # build-windows.ps1, build-macos.sh, package-portable.ps1, clean-dev.ps1
 docs/                # build / release / architecture notes
 ```
+
+For the full module map (all 37 Rust files), the text pipeline, the events,
+and the on-disk layout, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Contributing
 
