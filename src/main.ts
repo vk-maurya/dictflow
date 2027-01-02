@@ -342,7 +342,8 @@ function ico(name: string): string {
 }
 
 function navBtn(n: NavItem): string {
-  return `<button data-nav="${n.id}" class="${view === n.id ? "active" : ""}">${ico(n.ico)}<span>${n.label}</span></button>`;
+  const active = view === n.id;
+  return `<button data-nav="${n.id}" class="${active ? "active" : ""}"${active ? ` aria-current="page"` : ""}>${ico(n.ico)}<span>${n.label}</span></button>`;
 }
 
 const EMPTY_DAY: DayBucket = { dictations: 0, words: 0, audio_secs: 0, raw_words: 0, dict_hits: 0 };
@@ -642,6 +643,10 @@ function toast(msg: string, kind: "info" | "success" | "error" = "info", actionL
   const box = document.getElementById("toasts")!;
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
+  // Errors interrupt (assertive); everything else is announced politely.
+  // #toasts itself is role="status" aria-live="polite"; an alert child
+  // overrides that for its own contents.
+  el.setAttribute("role", kind === "error" ? "alert" : "status");
   el.textContent = msg;
   if (actionLabel && actionFn) {
     const btn = document.createElement("button");
@@ -859,6 +864,14 @@ function talkHold(): boolean {
   );
 }
 
+/** Accessible name for #mic-btn (it holds only an aria-hidden SVG). */
+function micLabel(): string {
+  if (status?.recording) return "Stop recording";
+  if (refining) return "Refining selection";
+  if (transcribing) return "Transcribing";
+  return "Start recording";
+}
+
 /** Lightweight tick: update footer + dictate bits without clobbering forms. */
 function paintStatusBits(): void {
   if (!status) return;
@@ -887,7 +900,10 @@ function paintStatusBits(): void {
           : `Idle — ${talkHold() ? `hold ${key}` : `press ${key}`} to talk`;
   }
   const mb = document.getElementById("mic-btn") as HTMLButtonElement | null;
-  if (mb) mb.classList.toggle("recording", status.recording);
+  if (mb) {
+    mb.classList.toggle("recording", status.recording);
+    mb.setAttribute("aria-label", micLabel());
+  }
   if (status.recording) startTimer();
   else stopTimer();
 }
@@ -1047,7 +1063,7 @@ function viewDictate(): string {
     ${warn}${whisperWarn}
     <div class="card">
       <div class="mic-wrap">
-        <button class="mic-btn${status?.recording ? " recording" : ""}" id="mic-btn">${ico("mic")}</button>
+        <button class="mic-btn${status?.recording ? " recording" : ""}" id="mic-btn" aria-label="${micLabel()}">${ico("mic")}</button>
         <div class="mic-state" id="mic-state"></div>
         <div class="rec-timer" id="rec-timer" hidden></div>
       </div>
@@ -1070,7 +1086,7 @@ function viewModels(): string {
   const tabs = (["all", "whisper", "parakeet"] as const)
     .map(
       (f) =>
-        `<button class="${modelFilter === f ? "active" : ""}" data-mfilter="${f}">${
+        `<button class="${modelFilter === f ? "active" : ""}" data-mfilter="${f}" aria-pressed="${modelFilter === f ? "true" : "false"}">${
           f === "all" ? "All" : f === "whisper" ? "Whisper" : "Parakeet"
         }</button>`
     )
@@ -1105,15 +1121,15 @@ function viewModels(): string {
         ${meter("Speed", m.speed)}${meter("Accuracy", m.accuracy)}
         ${progress}
         <div class="row">${action}
-          ${m.downloaded ? `<span class="muted tiny">on disk</span><button class="icon-btn" data-del-model="${m.id}" title="Delete model files">${ico("trash")}</button>` : ""}
+          ${m.downloaded ? `<span class="muted tiny">on disk</span><button class="icon-btn" data-del-model="${m.id}" title="Delete model files" aria-label="Delete ${esc(m.name)} model files">${ico("trash")}</button>` : ""}
         </div>
       </div>`;
     })
     .join("");
   const pane = `
     <div class="filter-tabs">
-      <button class="${modelsPane === "audio" ? "active" : ""}" id="pane-audio">Audio</button>
-      <button class="${modelsPane === "llm" ? "active" : ""}" id="pane-llm">Text cleanup</button>
+      <button class="${modelsPane === "audio" ? "active" : ""}" id="pane-audio" aria-pressed="${modelsPane === "audio" ? "true" : "false"}">Audio</button>
+      <button class="${modelsPane === "llm" ? "active" : ""}" id="pane-llm" aria-pressed="${modelsPane === "llm" ? "true" : "false"}">Text cleanup</button>
     </div>`;
   if (modelsPane === "llm") {
     const s = settings;
@@ -1182,7 +1198,7 @@ function viewModels(): string {
             </select></label>
           </div>
           <div class="set-row">
-            <div><b>Clean every English dictation</b><div class="desc">Enabling S1-mini selects English; Parakeet/API transcripts are also language-checked before cleanup.</div></div>
+            <div><label for="llm-on"><b>Clean every English dictation</b></label><div class="desc">Enabling S1-mini selects English; Parakeet/API transcripts are also language-checked before cleanup.</div></div>
             <input type="checkbox" id="llm-on" ${s?.llm_enabled ? "checked" : ""} ${s1Ready ? "" : "disabled"}>
           </div>
           <p class="provider-note">${esc(s1?.attribution ?? "S1-mini by Superwhisper; Apache 2.0 plus naming clause")}. The runtime listens on loopback only.</p>
@@ -1215,7 +1231,7 @@ function viewModels(): string {
         ${
           showConn
             ? `<div class="set-row">
-          <div><b>Polish after every dictation</b><div class="desc">Runs this prompt after local cleanup. Leave off to call the LLM only when cleanup is Medium or High.</div></div>
+          <div><label for="llm-on"><b>Polish after every dictation</b></label><div class="desc">Runs this prompt after local cleanup. Leave off to call the LLM only when cleanup is Medium or High.</div></div>
           <input type="checkbox" id="llm-on" ${s?.llm_enabled ? "checked" : ""}>
         </div>
         <div class="row">
@@ -1349,7 +1365,7 @@ function viewHistory(): string {
     <h1>History</h1>
     <p class="page-sub">${history.length} dictation${history.length === 1 ? "" : "s"} stored on this device only.</p>
     <div class="card"><div class="row">
-      <input type="text" id="hist-q" placeholder="Search transcripts…" value="${esc(historyQuery)}" style="flex:1;min-width:200px">
+      <input type="text" id="hist-q" placeholder="Search transcripts…" aria-label="Search transcripts" value="${esc(historyQuery)}" style="flex:1;min-width:200px">
       <button class="danger-ghost small" id="hist-clear">Clear all</button>
     </div></div>
     <div id="hist-list"></div>`;
@@ -1397,8 +1413,8 @@ function viewDictionary(): string {
     ? filtered
         .map(
           (e) => `<div class="dict-row${e.enabled ? "" : " dict-off"}">
-        <button class="icon-btn star${e.starred ? " on" : ""}" data-dict-star="${e.id}" title="Star">${e.starred ? "Starred" : "Star"}</button>
-        <input type="checkbox" data-dict-toggle="${e.id}" ${e.enabled ? "checked" : ""} title="Enable rule">
+        <button class="icon-btn star${e.starred ? " on" : ""}" data-dict-star="${e.id}" title="Star" aria-pressed="${e.starred ? "true" : "false"}" aria-label="Star rule ${esc(e.trigger)}">${e.starred ? "Starred" : "Star"}</button>
+        <input type="checkbox" data-dict-toggle="${e.id}" ${e.enabled ? "checked" : ""} title="Enable rule" aria-label="Enable rule ${esc(e.trigger)}">
         <div class="dict-rule"><b>${esc(e.trigger)}</b><span class="arrow">→</span>${esc(e.replacement) || "<i class='muted'>(delete)</i>"}${e.usage ? ` <span class="muted">×${e.usage}</span>` : ""}</div>
         <button class="icon-btn" data-dict-del="${e.id}">Delete</button>
       </div>`
@@ -1409,8 +1425,8 @@ function viewDictionary(): string {
     <h1>Dictionary</h1>
     <p class="page-sub">Vocab is short names and jargon. Snippets are longer expansions. Starred and most-used rise to the top. Runs fully offline.</p>
     <div class="filter-tabs">
-      <button class="${dictTab === "vocab" ? "active" : ""}" id="dict-tab-vocab">Vocab</button>
-      <button class="${dictTab === "snippet" ? "active" : ""}" id="dict-tab-snippet">Snippets</button>
+      <button class="${dictTab === "vocab" ? "active" : ""}" id="dict-tab-vocab" aria-pressed="${dictTab === "vocab" ? "true" : "false"}">Vocab</button>
+      <button class="${dictTab === "snippet" ? "active" : ""}" id="dict-tab-snippet" aria-pressed="${dictTab === "snippet" ? "true" : "false"}">Snippets</button>
     </div>
     <div class="card"><h3>Add ${dictTab === "snippet" ? "snippet" : "vocab"}</h3>
       <div class="add-form">
@@ -1512,7 +1528,7 @@ function viewHome(): string {
     if (!last || last.head !== head) groups.push({ head, items: [] });
     groups[groups.length - 1].items.push({ h, idx: history.indexOf(h) });
   }
-  const search = `<div class="timeline-search">${ico("search")}<input type="text" id="home-q" placeholder="Search" value="${esc(homeQuery)}"></div>`;
+  const search = `<div class="timeline-search">${ico("search")}<input type="text" id="home-q" placeholder="Search" aria-label="Search transcripts" value="${esc(homeQuery)}"></div>`;
   const feed = groups.length
     ? groups
         .map(
@@ -1521,7 +1537,7 @@ function viewHome(): string {
               ({ h, idx }) => `<div class="tl-row">
             <div class="tl-time">${fmtClockTime(h.date_unix)}</div>
             <div class="tl-text">${esc(h.text)}</div>
-            <div class="tl-actions"><button class="icon-only" data-copy-hist="${idx}" title="Copy">${ico("copy")}</button></div>
+            <div class="tl-actions"><button class="icon-only" data-copy-hist="${idx}" title="Copy" aria-label="Copy transcript">${ico("copy")}</button></div>
           </div>`
             )
             .join("")}`
@@ -1590,7 +1606,7 @@ function viewStats(): string {
     <h1>Insights</h1>
     <p class="page-sub">Minutes, pace, and time saved. Lifetime numbers survive Clear all.</p>
     <div class="filter-tabs" id="stats-period">
-      ${chips.map(([id, l]) => `<button class="${statsPeriod === id ? "active" : ""}" data-period="${id}">${l}</button>`).join("")}
+      ${chips.map(([id, l]) => `<button class="${statsPeriod === id ? "active" : ""}" data-period="${id}" aria-pressed="${statsPeriod === id ? "true" : "false"}">${l}</button>`).join("")}
     </div>
     ${heroTiles(t)}
     <div class="card">
@@ -1643,45 +1659,45 @@ function viewSettings(): string {
     <h1>Settings</h1>
     <p class="page-sub">Everything stays on this PC. No accounts, no telemetry.</p>
     <div class="card"><h3>Transcription</h3>
-      <div class="set-row"><div><b>Model</b><div class="desc">${
+      <div class="set-row"><div><label for="set-model"><b>Model</b></label><div class="desc">${
         speech.online
           ? `Speech uses <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}. Pick a local model below to switch back.`
           : `Currently <b>${esc(speech.name)}</b>. Parakeet v3 is the best all-rounder; Whisper needs its binary (below).`
       }</div></div>
         <select id="set-model">${modelOpts}</select></div>
-      <div class="set-row"><div><b>Language</b><div class="desc">Whisper source language. Parakeet v3 auto-detects.</div></div>
+      <div class="set-row"><div><label for="set-lang"><b>Language</b></label><div class="desc">Whisper source language. Parakeet v3 auto-detects.</div></div>
         <select id="set-lang">${langOpts}</select></div>
-      <div class="set-row"><div><b>Auto-paste</b><div class="desc">Type the result into the focused app via ${isMac ? "Cmd+V" : "Ctrl+V"} right after transcribing.</div></div>
+      <div class="set-row"><div><label for="set-paste"><b>Auto-paste</b></label><div class="desc">Type the result into the focused app via ${isMac ? "Cmd+V" : "Ctrl+V"} right after transcribing.</div></div>
         <input type="checkbox" id="set-paste" ${settings.auto_paste ? "checked" : ""}></div>
-      <div class="set-row"><div><b>Cleanup</b><div class="desc">None / Light / Full are local rules. Medium and High need an LLM (Models → LLM, coming next).</div></div>
+      <div class="set-row"><div><label for="set-cleanup"><b>Cleanup</b></label><div class="desc">None / Light / Full are local rules. Medium and High need an LLM (Models → LLM, coming next).</div></div>
         <select id="set-cleanup">${cleanupOpts}</select></div>
-      <div class="set-row"><div><b>Translate to English</b><div class="desc">Whisper only, needs a non-Auto language. Parakeet v3 hears 25 languages as-is.</div></div>
+      <div class="set-row"><div><label for="set-translate"><b>Translate to English</b></label><div class="desc">Whisper only, needs a non-Auto language. Parakeet v3 hears 25 languages as-is.</div></div>
         <input type="checkbox" id="set-translate" ${settings.translate ? "checked" : ""}></div>
     </div>
     <div class="card"><h3>Talk key</h3>
-      <div class="set-row"><div><b>Key</b><div class="desc">${isMac ? `<b>Fn / Globe</b> is the macOS default. While DictFlow is open it takes that key: dictation starts and the emoji panel stays closed. Quitting DictFlow puts the previous Globe action back. Allow Input Monitoring if macOS asks. Other single-key options never interfere with typing.` : `Right Ctrl is the safest default. Left Ctrl works but Ctrl+C/S/V briefly opens then discards the mic.`}</div></div>
+      <div class="set-row"><div><label for="set-hotkey"><b>Key</b></label><div class="desc">${isMac ? `<b>Fn / Globe</b> is the macOS default. While DictFlow is open it takes that key: dictation starts and the emoji panel stays closed. Quitting DictFlow puts the previous Globe action back. Allow Input Monitoring if macOS asks. Other single-key options never interfere with typing.` : `Right Ctrl is the safest default. Left Ctrl works but Ctrl+C/S/V briefly opens then discards the mic.`}</div></div>
         <select id="set-hotkey">${hotkeyOpts}</select></div>
-      <div class="set-row"><div><b>Mode</b><div class="desc">${isMac ? `<b>Hold</b>: hold to record, release to stop. <b>Tap toggle</b>: tap once to start, tap again to stop. <b>Double-tap</b> (Fn only): double-tap to start continuous dictation, tap once to stop — exactly like Apple dictation.` : `Hold: press-and-hold to record, release to transcribe. Toggle: press to start, press again to stop.`}</div></div>
+      <div class="set-row"><div><label for="set-mode"><b>Mode</b></label><div class="desc">${isMac ? `<b>Hold</b>: hold to record, release to stop. <b>Tap toggle</b>: tap once to start, tap again to stop. <b>Double-tap</b> (Fn only): double-tap to start continuous dictation, tap once to stop — exactly like Apple dictation.` : `Hold: press-and-hold to record, release to transcribe. Toggle: press to start, press again to stop.`}</div></div>
         <select id="set-mode">${modeOpts}</select></div>
     </div>
     <div class="card"><h3>Microphone</h3>
-      <div class="set-row"><div><b>Input device</b><div class="desc">Leave as ${isMac ? "system" : "Windows"} default, or pin a headset. If that device is unplugged, the next take falls back automatically.</div></div>
+      <div class="set-row"><div><label for="set-mic"><b>Input device</b></label><div class="desc">Leave as ${isMac ? "system" : "Windows"} default, or pin a headset. If that device is unplugged, the next take falls back automatically.</div></div>
         <select id="set-mic">${micOpts}</select></div>
     </div>
     <div class="card"><h3>Overlay &amp; shortcuts</h3>
-      <div class="set-row"><div><b>Floating pill</b><div class="desc">Always-on-top meter. Click to start or stop. Drag it anywhere on the screen.</div></div>
+      <div class="set-row"><div><label for="set-overlay"><b>Floating pill</b></label><div class="desc">Always-on-top meter. Click to start or stop. Drag it anywhere on the screen.</div></div>
         <input type="checkbox" id="set-overlay" ${settings.overlay_enabled ? "checked" : ""}></div>
-      <div class="set-row"><div><b>Dock edge</b><div class="desc">Optional. Choosing an edge parks the pill there. Dragging it again leaves it where you drop it.</div></div>
+      <div class="set-row"><div><label for="set-edge"><b>Dock edge</b></label><div class="desc">Optional. Choosing an edge parks the pill there. Dragging it again leaves it where you drop it.</div></div>
         <select id="set-edge">${edgeOpts}</select></div>
-      <div class="set-row"><div><b>Paste last</b><div class="desc">Wispr default is Shift+Alt+Z. Pastes the newest transcript into the focused app.</div></div>
+      <div class="set-row"><div><label for="set-paste-last"><b>Paste last</b></label><div class="desc">Wispr default is Shift+Alt+Z. Pastes the newest transcript into the focused app.</div></div>
         <select id="set-paste-last">${pasteOpts}</select></div>
-      <div class="set-row"><div><b>Copy last</b><div class="desc">Wispr default is Shift+Alt+X. Copies without pasting.</div></div>
+      <div class="set-row"><div><label for="set-copy-last"><b>Copy last</b></label><div class="desc">Wispr default is Shift+Alt+X. Copies without pasting.</div></div>
         <select id="set-copy-last">${copyOpts}</select></div>
-      <div class="set-row"><div><b>Refine selection</b><div class="desc">Select text in any app, then press this shortcut. DictFlow rewrites it with the model from Models → Text cleanup and pastes over the selection. Default is ${isMac ? "Option+1" : "Alt+1"}.</div></div>
+      <div class="set-row"><div><label for="set-refine"><b>Refine selection</b></label><div class="desc">Select text in any app, then press this shortcut. DictFlow rewrites it with the model from Models → Text cleanup and pastes over the selection. Default is ${isMac ? "Option+1" : "Alt+1"}.</div></div>
         <select id="set-refine">${refineOpts}</select></div>
-      <div class="set-row"><div><b>20-minute cap</b><div class="desc">Always warns at 19 minutes. Turn this on to auto-finish (keep) the take at 20, matching Wispr. Off = unlimited.</div></div>
+      <div class="set-row"><div><label for="set-cap"><b>20-minute cap</b></label><div class="desc">Always warns at 19 minutes. Turn this on to auto-finish (keep) the take at 20, matching Wispr. Off = unlimited.</div></div>
         <input type="checkbox" id="set-cap" ${settings.session_cap ? "checked" : ""}></div>
-      <div class="set-row"><div><b>Transcribe while you talk</b><div class="desc">Cuts long dictation at natural pauses and transcribes each piece in the background, so the text appears sooner after you stop. Nothing is skipped. Turn off to transcribe the whole take at once.</div></div>
+      <div class="set-row"><div><label for="set-segment"><b>Transcribe while you talk</b></label><div class="desc">Cuts long dictation at natural pauses and transcribes each piece in the background, so the text appears sooner after you stop. Nothing is skipped. Turn off to transcribe the whole take at once.</div></div>
         <input type="checkbox" id="set-segment" ${settings.segment_dictation !== false ? "checked" : ""}></div>
     </div>
     <div class="card"><h3>Storage & engine</h3>
@@ -1693,7 +1709,7 @@ function viewSettings(): string {
     <div class="card"><h3>About</h3>
       <div class="set-row"><div><b>Version</b><div class="desc">DictFlow ${esc(status?.version ?? "")} — MIT open source, 100% offline.</div></div>
         <button class="small ghost" id="check-updates">Check for updates</button></div>
-      <div class="set-row"><div><b>Launch at Login</b><div class="desc">Launch minimized to the tray at login.</div></div>
+      <div class="set-row"><div><label for="set-autostart"><b>Launch at Login</b></label><div class="desc">Launch minimized to the tray at login.</div></div>
         <input type="checkbox" id="set-autostart"></div>
     </div>`;
 }
@@ -1737,8 +1753,8 @@ function viewOnboard(): string {
           : "Right Ctrl is the safest default — it never types a character. Hold to talk, release to paste."
       }</p>
       <div class="card">
-        <div class="set-row"><div><b>Key</b></div><select id="on-hotkey">${hotkeyOpts}</select></div>
-        <div class="set-row"><div><b>Mode</b></div><select id="on-mode">${modeOpts}</select></div>
+        <div class="set-row"><div><label for="on-hotkey"><b>Key</b></label></div><select id="on-hotkey">${hotkeyOpts}</select></div>
+        <div class="set-row"><div><label for="on-mode"><b>Mode</b></label></div><select id="on-mode">${modeOpts}</select></div>
       </div>`;
   } else if (onboardStep === "permissions") {
     body = `<h1>Permissions</h1>
@@ -1796,7 +1812,7 @@ function viewOnboard(): string {
 function render(): void {
   if (settings && !settings.onboarded) {
     view = "onboard";
-    document.getElementById("app")!.innerHTML = `<main class="main onboard-shell" id="view"></main><div id="toasts"></div>`;
+    document.getElementById("app")!.innerHTML = `<main class="main onboard-shell" id="view" aria-label="Setup"></main><div id="toasts" role="status" aria-live="polite"></div>`;
     renderView();
     return;
   }
@@ -1811,8 +1827,8 @@ function render(): void {
       <nav class="nav nav-foot">${NAV_FOOT.map(navBtn).join("")}</nav>
       <div class="side-footer"><span id="side-dot" class="status-dot dot-gray"></span><span id="side-model">…</span></div>
     </aside>
-    <main class="main" id="view"></main>
-    <div id="toasts"></div>`;
+    <main class="main" id="view" aria-label="DictFlow"></main>
+    <div id="toasts" role="status" aria-live="polite"></div>`;
   document.querySelectorAll("[data-nav]").forEach((b) =>
     (b as HTMLButtonElement).onclick = () => {
       stopPlayback();

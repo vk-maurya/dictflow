@@ -50,11 +50,21 @@ let pending: { dx: number; dy: number } | null = null;
 const pill = () => document.getElementById("pill");
 const canvas = () => document.getElementById("wave") as HTMLCanvasElement | null;
 
+/** Accessible name for the pill, kept in step with the visible phase. */
+function pillLabel(next: Phase): string {
+  if (next === "recording") return "DictFlow dictation pill — recording. Press Enter or Space to stop";
+  if (next === "transcribing") return "DictFlow dictation pill — transcribing";
+  if (next === "refining") return "DictFlow dictation pill — refining selection";
+  return "DictFlow dictation pill — press Enter or Space to start dictating";
+}
+
 function setPhase(next: Phase): void {
   if (phase === next) return;
   phase = next;
-  pill()?.classList.remove("idle", "recording", "transcribing", "refining", "copychip");
-  pill()?.classList.add(next);
+  const host = pill();
+  host?.classList.remove("idle", "recording", "transcribing", "refining", "copychip");
+  host?.classList.add(next);
+  host?.setAttribute("aria-label", pillLabel(next));
   reportHitRect();
   const status = document.getElementById("status");
   if (status) {
@@ -289,6 +299,13 @@ async function boot(): Promise<void> {
     };
     host.addEventListener("pointerup", onRelease);
     host.addEventListener("pointercancel", onRelease);
+    // Keyboard parity with a click (Enter/Space), per role="button".
+    host.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      if (phase === "transcribing" || phase === "refining" || toggling) return;
+      e.preventDefault();
+      void toggleFromOverlay();
+    });
   }
 
   await listen<string>("dictflow://overlay-edge", (e) => applyEdge(e.payload));

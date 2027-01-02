@@ -33,6 +33,12 @@ html:active, body:active { cursor: grabbing; }
 
 #pill:active { cursor: grabbing; }
 
+/* Keyboard focus ring on the dark pill (amber is 9.9:1 on black). */
+#pill:focus-visible {
+  outline: 2px solid #f5b942;
+  outline-offset: 2px;
+}
+
 #pill.idle {
   width: 48px;
   height: 11px;
@@ -156,6 +162,9 @@ html:active, body:active { cursor: grabbing; }
 @keyframes rec-pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.4; transform: scale(0.82); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #pill.recording .dot { animation: none; }
 }
 
 #wave {
