@@ -59,7 +59,6 @@ jobs:
           CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1040000"
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
           CLAUDE_CONFIG_DIR: ${{ runner.temp }}/claude-config
-          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
@@ -70,10 +69,20 @@ jobs:
           fi
           mkdir -p "$CLAUDE_CONFIG_DIR"
           # Snapshot the bot comment ids that already exist before this run, so
-          # the gate can only accept a verdict comment posted by THIS run.
-          gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+          # the gate can only accept a verdict comment posted by THIS run. Write
+          # to a temp file, move it into place only after the full paginated
+          # fetch succeeded, then create a success marker the gate requires. A
+          # failed or partial fetch therefore never leaves a snapshot the gate
+          # would trust.
+          SNAPSHOT="$RUNNER_TEMP/claude-review-existing-comments.txt"
+          SNAPSHOT_TMP="$RUNNER_TEMP/claude-review-existing-comments.txt.tmp"
+          SNAPSHOT_OK="$RUNNER_TEMP/claude-review-snapshot.ok"
+          rm -f "$SNAPSHOT" "$SNAPSHOT_TMP" "$SNAPSHOT_OK"
+          GH_TOKEN="${{ github.token }}" gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
             --jq '.[] | select(.user.login == "github-actions[bot]") | .id' \
-            | tr -d '\r' | sort -n > "$RUNNER_TEMP/claude-review-existing-comments.txt"
+            | tr -d '\r' | sort -n > "$SNAPSHOT_TMP"
+          mv -f "$SNAPSHOT_TMP" "$SNAPSHOT"
+          touch "$SNAPSHOT_OK"
           cat > "$RUNNER_TEMP/claude-review-prompt.txt" <<'CLAUDE_PROMPT'
           You are "Claude Reviewer", an automated senior code reviewer for this repository.
 
@@ -171,8 +180,40 @@ jobs:
           # --safe-mode ignores CLAUDE.md, project/user settings, plugins, hooks and
           # MCP servers, so a PR cannot inject instructions through a committed
           # CLAUDE.md or .claude/ config in the checked-out head.
+          #
+          # The agent's Bash environment must not contain the provider key or
+          # the workflow token. CLAUDE_CODE_SHELL_PREFIX wraps every Bash tool
+          # command so those variables are stripped before the command reaches
+          # bash; gh itself gets the workflow token from a shim placed earlier
+          # in PATH, so the token is never part of the model's shell env.
+          SHIM_DIR="$RUNNER_TEMP/claude-review-bin"
+          REAL_GH="$(command -v gh)"
+          SHELL_PREFIX="$RUNNER_TEMP/claude-review-shell-prefix.sh"
+          mkdir -p "$SHIM_DIR"
+          cat > "$SHIM_DIR/gh" <<GH_SHIM
+          #!/bin/sh
+          GH_TOKEN='${{ github.token }}' exec "$REAL_GH" "\$@"
+          GH_SHIM
+          chmod 700 "$SHIM_DIR/gh"
+          cat > "$SHELL_PREFIX" <<'SHELL_PREFIX_EOF'
+          #!/bin/sh
+          exec env -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u ROUTERPLUS_API_KEY -u GH_TOKEN -u GITHUB_TOKEN /bin/bash -c "$1"
+          SHELL_PREFIX_EOF
+          chmod 700 "$SHELL_PREFIX"
+          export PATH="$SHIM_DIR:$PATH"
+          export CLAUDE_CODE_SHELL_PREFIX="$SHELL_PREFIX"
+          # The allowlist uses exact-match rules (no ":*" suffix) for the literal
+          # PR number and repository, so extra arguments, other gh subcommands,
+          # redirects, and command substitution are denied by the permission
+          # checker. The heredoc form used by the prompt still matches.
           claude --safe-mode -p "$(cat "$RUNNER_TEMP/claude-review-prompt.txt")" \
-            --allowedTools "Read(./**)" "Bash(gh pr diff:*)" "Bash(gh pr comment:*)" "Bash(gh pr review:*)" "Bash(gh pr view:*)" \
+            --allowedTools "Read(./**)" \
+              "Bash(gh pr diff ${{ github.event.pull_request.number }} --repo ${{ github.repository }})" \
+              "Bash(gh pr comment ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --body-file -)" \
+              "Bash(gh pr review ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --approve --body-file -)" \
+              "Bash(gh pr review ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --comment --body-file -)" \
+              "Bash(gh pr review ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --request-changes --body-file -)" \
+              "Bash(gh pr view ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --json title,body,commits)" \
             --output-format text \
             --max-turns 40
 
@@ -185,17 +226,22 @@ jobs:
         run: |
           set -euo pipefail
           SNAPSHOT="$RUNNER_TEMP/claude-review-existing-comments.txt"
-          if [ ! -f "$SNAPSHOT" ]; then
-            echo "::error::Claude review step did not run; cannot verify a verdict comment"
+          SNAPSHOT_OK="$RUNNER_TEMP/claude-review-snapshot.ok"
+          if [ ! -f "$SNAPSHOT_OK" ] || [ ! -f "$SNAPSHOT" ]; then
+            echo "::error::Claude review step did not complete the pre-run comment snapshot; cannot verify a verdict comment"
             exit 1
           fi
           # Only comments authored by this workflow's GITHUB_TOKEN identity
           # (github-actions[bot]) and posted during this run count. Comments from
           # other users and stale verdicts from earlier runs are ignored, and all
           # comment pages are read. The verdict is the comment's final non-empty
-          # line, matched exactly.
+          # line, matched exactly. Every new verdict comment counts: any
+          # CHANGES REQUIRED verdict fails the gate, and more than one new
+          # verdict comment is rejected as ambiguous instead of letting the
+          # last one win.
           VERDICT_COMMENT=""
-          VERDICT_LINE=""
+          READY_VERDICTS=0
+          CHANGES_VERDICTS=0
           NEW_COMMENTS=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
             --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") | "\(.id) \(.body | @base64)"')
           while read -r id encoded; do
@@ -208,19 +254,28 @@ jobs:
             body=$(printf '%s' "$encoded" | base64 --decode)
             last_line=$(printf '%s\n' "$body" | tr -d '\r' | sed -E 's/[[:space:]]+$//' | awk 'NF { line = $0 } END { print line }')
             case "$last_line" in
-              "VERDICT: READY TO MERGE"|"VERDICT: CHANGES REQUIRED")
+              "VERDICT: CHANGES REQUIRED")
+                CHANGES_VERDICTS=$((CHANGES_VERDICTS + 1))
                 VERDICT_COMMENT="$body"
-                VERDICT_LINE="$last_line"
+                ;;
+              "VERDICT: READY TO MERGE")
+                READY_VERDICTS=$((READY_VERDICTS + 1))
+                VERDICT_COMMENT="$body"
                 ;;
             esac
           done <<< "$NEW_COMMENTS"
-          if [ -z "$VERDICT_COMMENT" ]; then
+          TOTAL_VERDICTS=$((READY_VERDICTS + CHANGES_VERDICTS))
+          if [ "$TOTAL_VERDICTS" -eq 0 ]; then
             echo "::error::Claude review did not post a verdict comment"
             exit 1
           fi
           echo "$VERDICT_COMMENT" | tail -5
-          if [ "$VERDICT_LINE" = "VERDICT: CHANGES REQUIRED" ]; then
+          if [ "$CHANGES_VERDICTS" -gt 0 ]; then
             echo "::error::Claude review found blocking issues (MUST-HAVE or SHOULD-HAVE)"
+            exit 1
+          fi
+          if [ "$TOTAL_VERDICTS" -gt 1 ]; then
+            echo "::error::Claude review posted ${TOTAL_VERDICTS} verdict comments in this run; refusing to accept an ambiguous verdict"
             exit 1
           fi
           echo "Claude verdict: READY TO MERGE"
