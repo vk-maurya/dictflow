@@ -486,6 +486,82 @@ pub(crate) async fn stop_transcribe(
     }
 }
 
+/// Largest file `transcribe_file` will copy into the recordings folder.
+pub(crate) const MAX_TRANSCRIBE_FILE_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Removes a copied audio file unless disarmed. `transcribe_file` uses it so
+/// *every* error path (copy failure, decode failure, task panic, cancelled
+/// future) cleans up the private copy in `recordings/` (SEC-08).
+struct RemoveOnDrop {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl RemoveOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Validates a user-chosen path before `transcribe_file` copies anything:
+/// regular file, `.wav` extension (case-insensitive), bounded size, and a real
+/// WAV header whose format the decoder accepts (SEC-08 / REL-10).
+pub(crate) fn validate_transcribe_source(path: &str) -> Result<u64, String> {
+    if path.trim().is_empty() {
+        return Err("file not found".to_owned());
+    }
+    let p = Path::new(path);
+    if !p.is_file() {
+        return Err("file not found".to_owned());
+    }
+    let is_wav = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    if !is_wav {
+        return Err("only .wav audio files can be transcribed".to_owned());
+    }
+    let meta = std::fs::metadata(p).map_err(|e| format!("read file info: {e}"))?;
+    if meta.len() == 0 {
+        return Err("audio file is empty".to_owned());
+    }
+    if meta.len() > MAX_TRANSCRIBE_FILE_BYTES {
+        return Err(format!(
+            "audio file is too large ({} MB max)",
+            MAX_TRANSCRIBE_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    text::validate_wav_file(p)?;
+    Ok(meta.len())
+}
+
+/// Unique copy name: `file-<unix nanos>-<pid>-<nanos-since-start>.wav`.
+fn copied_audio_name() -> String {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "file-{nanos}-{}-{}.wav",
+        std::process::id(),
+        start.elapsed().as_nanos()
+    )
+}
+
 /// Transcribe an audio file on disk (WAV for now — the loader reads PCM WAV;
 /// mp3/video need a decoder and are a v0.3 item). Saves to history like a
 /// dictation. Mirrors SpeakType's TranscribeAudioView minus drag-drop.
@@ -495,9 +571,7 @@ pub(crate) async fn transcribe_file(
     state: State<'_, Mutex<AppState>>,
     path: String,
 ) -> Result<String, String> {
-    if !Path::new(&path).is_file() {
-        return Err("file not found".to_owned());
-    }
+    validate_transcribe_source(&path)?;
     let owned = {
         let mut s = state.lock().unwrap();
         if s.recording || s.transcribing {
@@ -506,18 +580,21 @@ pub(crate) async fn transcribe_file(
         let dir = s.data_dir.join("recordings");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         s.transcribing = true;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        dir.join(format!("file-{stamp}.wav"))
+        dir.join(copied_audio_name())
     };
+    let mut cleanup = RemoveOnDrop::new(owned.clone());
     let _ = app.emit(crate::events::TRANSCRIBING, true);
     // Copy into our recordings folder: playback keeps working if the original
     // moves, and the webview can load it back by file name.
     if let Err(error) = std::fs::copy(&path, &owned) {
         set_transcribing(&app, false);
         return Err(format!("copy audio file: {error}"));
+    }
+    // Re-check the copy itself: the source path could have changed between
+    // the check above and the copy. Validating the copy closes that gap.
+    if let Err(error) = text::validate_wav_file(&owned) {
+        set_transcribing(&app, false);
+        return Err(error);
     }
     let (input, parakeet, segment_cfg, data_dir) = {
         let s = state.lock().unwrap();
@@ -539,7 +616,6 @@ pub(crate) async fn transcribe_file(
             .await;
     let result = finish_transcribe_task(&app, &owned, result)?;
     if result.text.is_empty() {
-        let _ = std::fs::remove_file(&owned);
         return Ok("nothing to save after cleanup".to_owned());
     }
     {
@@ -556,6 +632,7 @@ pub(crate) async fn transcribe_file(
             cleanup,
         });
     }
+    cleanup.disarm();
     let _ = app.emit(crate::events::HISTORY_UPDATED, ());
     let _ = app.emit(crate::events::COMMITTED, committed(result.text.clone()));
     Ok(result.text)
@@ -681,6 +758,82 @@ mod tests {
         assert!(wav.exists());
         assert!(s.active.is_none());
         let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    fn temp_wav(tag: &str, bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "dictflow-{tag}-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn transcribe_source_validation_rejects_bad_inputs() {
+        // Missing file.
+        assert!(validate_transcribe_source("").is_err());
+        assert!(validate_transcribe_source(&std::env::temp_dir().join("nope.wav").display().to_string()).is_err());
+
+        // Wrong extension, even with valid WAV bytes.
+        let wav = text::wav_bytes_mono_16k(&[0.0; 160], 16_000).unwrap();
+        let dir = std::env::temp_dir();
+        let txt = dir.join(format!("dictflow-src-{}.txt", std::process::id()));
+        std::fs::write(&txt, &wav).unwrap();
+        assert!(validate_transcribe_source(&txt.display().to_string()).is_err());
+        let _ = std::fs::remove_file(&txt);
+
+        // Empty .wav.
+        let empty = temp_wav("empty", b"");
+        assert!(validate_transcribe_source(&empty.display().to_string()).is_err());
+        let _ = std::fs::remove_file(&empty);
+
+        // .wav extension but not a WAV header.
+        let junk = temp_wav("junk", b"not a wave file at all");
+        assert!(validate_transcribe_source(&junk.display().to_string()).is_err());
+        let _ = std::fs::remove_file(&junk);
+
+        // Valid WAV passes, and a .WAV uppercase extension is accepted.
+        let good = temp_wav("good", &wav);
+        assert!(validate_transcribe_source(&good.display().to_string()).is_ok());
+        let upper = good.with_extension("WAV");
+        std::fs::rename(&good, &upper).unwrap();
+        assert!(validate_transcribe_source(&upper.display().to_string()).is_ok());
+        let _ = std::fs::remove_file(&upper);
+    }
+
+    #[test]
+    fn copied_audio_names_are_unique_and_valid() {
+        let a = copied_audio_name();
+        let b = copied_audio_name();
+        assert_ne!(a, b);
+        assert!(a.ends_with(".wav"));
+        assert!(crate::commands::valid_audio_file_name(&a), "{a}");
+        assert!(crate::commands::valid_audio_file_name(&b), "{b}");
+    }
+
+    #[test]
+    fn remove_on_drop_deletes_only_when_armed() {
+        let dir = std::env::temp_dir();
+        let armed_path = dir.join(format!("dictflow-drop-armed-{}.bin", std::process::id()));
+        std::fs::write(&armed_path, b"x").unwrap();
+        {
+            let _guard = RemoveOnDrop::new(armed_path.clone());
+        }
+        assert!(!armed_path.exists());
+
+        let kept_path = dir.join(format!("dictflow-drop-kept-{}.bin", std::process::id()));
+        std::fs::write(&kept_path, b"x").unwrap();
+        {
+            let mut guard = RemoveOnDrop::new(kept_path.clone());
+            guard.disarm();
+        }
+        assert!(kept_path.exists());
+        let _ = std::fs::remove_file(&kept_path);
     }
 
     #[test]

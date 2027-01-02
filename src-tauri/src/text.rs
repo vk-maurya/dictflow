@@ -322,26 +322,126 @@ pub fn smart_trailing_punctuation(text: &str) -> String {
 // Audio: load any PCM WAV as mono 16 kHz f32
 // ---------------------------------------------------------------------------
 
+/// WAV formats we accept. Anything outside these bounds is rejected before
+/// allocating, so an untrusted header (e.g. an imported file) cannot trigger a
+/// huge allocation or an infinite resample (REL-10).
+pub const WAV_MAX_SAMPLE_RATE: u32 = 384_000;
+pub const WAV_MAX_CHANNELS: u16 = 8;
+/// Longest audio accepted by [`load_wav_mono_16k`]: 1 hour.
+pub const WAV_MAX_SECS: u64 = 60 * 60;
+/// Ceiling on decoded interleaved samples (all channels): 115.2 M f32 values
+/// (~460 MB peak). A 30-minute 48 kHz mono take sits comfortably below it.
+pub const WAV_MAX_DECODED_SAMPLES: u64 = 16_000 * WAV_MAX_SECS * 2;
+/// Output cap for the 16 kHz resampler: 1 hour at 16 kHz.
+pub const WAV_MAX_FRAMES_16K: usize = 16_000 * WAV_MAX_SECS as usize;
+
+/// Why a WAV header was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WavError {
+    SampleRate(u32),
+    Channels(u16),
+    UnsupportedFormat { bits: u16, format: String },
+    TooLong { frames: u64, seconds: u64 },
+}
+
+impl std::fmt::Display for WavError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WavError::SampleRate(rate) => {
+                write!(f, "unsupported WAV format: sample rate {rate} Hz")
+            }
+            WavError::Channels(ch) => write!(f, "unsupported WAV format: {ch} channels"),
+            WavError::UnsupportedFormat { bits, format } => {
+                write!(f, "unsupported WAV format: {bits}-bit {format}")
+            }
+            WavError::TooLong { frames, seconds } => {
+                write!(f, "audio file is too long: {frames} frames (~{seconds} s)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WavError {}
+
+/// Validates a WAV header before any samples are read. `frames` is the frame
+/// count at the file's own rate (interleaved samples / channels).
+pub fn validate_wav_spec(spec: &hound::WavSpec, frames: u64) -> std::result::Result<(), WavError> {
+    if spec.sample_rate == 0 || spec.sample_rate > WAV_MAX_SAMPLE_RATE {
+        return Err(WavError::SampleRate(spec.sample_rate));
+    }
+    if spec.channels == 0 || spec.channels > WAV_MAX_CHANNELS {
+        return Err(WavError::Channels(spec.channels));
+    }
+    match (spec.bits_per_sample, spec.sample_format) {
+        (16, hound::SampleFormat::Int) | (32, hound::SampleFormat::Float) => {}
+        (bits, fmt) => {
+            return Err(WavError::UnsupportedFormat {
+                bits,
+                format: format!("{fmt:?}"),
+            });
+        }
+    }
+    let max_frames = spec.sample_rate as u64 * WAV_MAX_SECS;
+    let samples = frames.saturating_mul(spec.channels as u64);
+    if frames > max_frames || samples > WAV_MAX_DECODED_SAMPLES {
+        let seconds = frames.div_ceil(spec.sample_rate as u64);
+        return Err(WavError::TooLong { frames, seconds });
+    }
+    Ok(())
+}
+
+/// Checks the header of a WAV file on disk without reading its samples.
+/// Used by `transcribe_file` to reject non-WAV or hostile inputs before copying.
+pub fn validate_wav_file(path: &Path) -> std::result::Result<hound::WavSpec, String> {
+    let reader = hound::WavReader::open(path).map_err(|e| format!("not a valid WAV file: {e}"))?;
+    let spec = reader.spec();
+    validate_wav_spec(&spec, reader.duration() as u64).map_err(|e| e.to_string())?;
+    Ok(spec)
+}
+
 /// Read a WAV file and return mono samples resampled to 16 kHz.
 pub fn load_wav_mono_16k(path: &Path) -> Result<Vec<f32>> {
     let mut reader = hound::WavReader::open(path)
         .with_context(|| format!("open {}", path.display()))?;
     let spec = reader.spec();
+    validate_wav_spec(&spec, reader.duration() as u64)?;
     let from_rate = spec.sample_rate;
-    let channels = spec.channels.max(1) as usize;
+    let channels = spec.channels as usize;
 
+    // Pre-size from the header's length, clamped by the validation above so a
+    // lying header cannot reserve unbounded memory. The loop also enforces the
+    // cap against the real sample count, so a header that under-reports its
+    // length still cannot produce an unbounded vector.
+    let declared = (reader.len() as u64).min(WAV_MAX_DECODED_SAMPLES) as usize;
+    let max_samples = WAV_MAX_DECODED_SAMPLES as usize;
+    let too_long = |samples: usize| {
+        let frames = (samples / channels) as u64;
+        WavError::TooLong {
+            frames,
+            seconds: frames.div_ceil(spec.sample_rate as u64),
+        }
+    };
     let interleaved: Vec<f32> = match (spec.bits_per_sample, spec.sample_format) {
-        (16, hound::SampleFormat::Int) => reader
-            .samples::<i16>()
-            .collect::<Result<Vec<_>, _>>()
-            .context("read i16 samples")?
-            .into_iter()
-            .map(|s| s as f32 / i16::MAX as f32)
-            .collect(),
-        (32, hound::SampleFormat::Float) => reader
-            .samples::<f32>()
-            .collect::<Result<Vec<_>, _>>()
-            .context("read f32 samples")?,
+        (16, hound::SampleFormat::Int) => {
+            let mut v = Vec::with_capacity(declared);
+            for sample in reader.samples::<i16>() {
+                if v.len() >= max_samples {
+                    return Err(too_long(v.len() + 1).into());
+                }
+                v.push(sample.context("read i16 samples")? as f32 / i16::MAX as f32);
+            }
+            v
+        }
+        (32, hound::SampleFormat::Float) => {
+            let mut v = Vec::with_capacity(declared);
+            for sample in reader.samples::<f32>() {
+                if v.len() >= max_samples {
+                    return Err(too_long(v.len() + 1).into());
+                }
+                v.push(sample.context("read f32 samples")?);
+            }
+            v
+        }
         (bits, fmt) => anyhow::bail!("unsupported WAV format: {bits}-bit {fmt:?}"),
     };
 
@@ -355,25 +455,64 @@ pub fn load_wav_mono_16k(path: &Path) -> Result<Vec<f32>> {
             .collect()
     };
 
-    Ok(resample_linear(&mono, from_rate, 16_000))
+    resample_linear(&mono, from_rate, 16_000)
+}
+
+/// Output length for [`resample_linear`], clamped to `max_out` so a
+/// pathological rate ratio cannot request an unbounded allocation.
+fn resample_out_len(len: usize, from_rate: u32, to_rate: u32, max_out: usize) -> usize {
+    let ratio = from_rate as f64 / to_rate as f64;
+    let wanted = (len as f64 / ratio).ceil();
+    if wanted.is_finite() && wanted >= 1.0 {
+        let cap = max_out as f64;
+        (wanted.min(cap).ceil() as usize).max(1)
+    } else {
+        len.min(max_out).max(1)
+    }
 }
 
 /// Linear-interpolation resampler for f32 mono audio.
-pub fn resample_linear(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if from_rate == to_rate || samples.is_empty() {
-        return samples.to_vec();
+///
+/// Rates must be nonzero and the output is bounded: an invalid rate returns an
+/// error instead of attempting a huge allocation, and a pathological
+/// downsample ratio is capped at [`WAV_MAX_FRAMES_16K`].
+pub fn resample_linear(samples: &[f32], from_rate: u32, to_rate: u32) -> Result<Vec<f32>> {
+    resample_linear_capped(samples, from_rate, to_rate, WAV_MAX_FRAMES_16K)
+}
+
+/// [`resample_linear`] with an explicit output cap (SEC-08/REL-10 tests and
+/// the 16 kHz loader use the 1-hour default; the cap makes an extreme ratio
+/// testable without allocating a huge buffer).
+pub fn resample_linear_capped(
+    samples: &[f32],
+    from_rate: u32,
+    to_rate: u32,
+    max_out: usize,
+) -> Result<Vec<f32>> {
+    if from_rate == 0 || to_rate == 0 {
+        anyhow::bail!("invalid resample rate: {from_rate} -> {to_rate}");
+    }
+    if samples.is_empty() {
+        return Ok(Vec::new());
+    }
+    if from_rate == to_rate {
+        return Ok(samples.to_vec());
     }
     let ratio = from_rate as f64 / to_rate as f64;
-    let out_len = ((samples.len() as f64 / ratio).ceil() as usize).max(1);
-    (0..out_len)
-        .map(|i| {
-            let pos = i as f64 * ratio;
-            let lo = pos.floor() as usize;
-            let hi = (lo + 1).min(samples.len() - 1);
-            let frac = (pos - lo as f64) as f32;
-            samples[lo] * (1.0 - frac) + samples[hi] * frac
-        })
-        .collect()
+    let out_len = resample_out_len(samples.len(), from_rate, to_rate, max_out);
+    let mut out = Vec::with_capacity(out_len);
+    let last = samples.len() - 1;
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let raw = pos.floor();
+        // Clamp before converting: `as usize` saturates, and lo/hi must stay
+        // inside the slice even if `out_len` was capped below the true length.
+        let lo = if raw >= last as f64 { last } else { raw as usize };
+        let hi = (lo + 1).min(last);
+        let frac = (pos - lo as f64).clamp(0.0, 1.0) as f32;
+        out.push(samples[lo] * (1.0 - frac) + samples[hi] * frac);
+    }
+    Ok(out)
 }
 
 /// Encode mono f32 samples as an in-memory 16-bit PCM WAV (for upload APIs).
@@ -488,9 +627,24 @@ mod tests {
     #[test]
     fn resample_passthrough_and_downsample() {
         let s = vec![0.0, 1.0, 0.0, -1.0];
-        assert_eq!(resample_linear(&s, 16_000, 16_000), s);
-        let down = resample_linear(&vec![0.0; 48_000], 48_000, 16_000);
+        assert_eq!(resample_linear(&s, 16_000, 16_000).unwrap(), s);
+        let down = resample_linear(&vec![0.0; 48_000], 48_000, 16_000).unwrap();
         assert_eq!(down.len(), 16_000);
+        // A zero rate is rejected instead of producing an infinite length.
+        assert!(resample_linear(&s, 0, 16_000).is_err());
+        assert!(resample_linear(&s, 16_000, 0).is_err());
+        // A huge upsample ratio is capped rather than allocating without bound.
+        assert_eq!(resample_out_len(64, 1, 384_000, 1_000), 1_000);
+        let capped = resample_linear_capped(&[0.25; 64], 1, 384_000, 50).unwrap();
+        assert_eq!(capped.len(), 50);
+        assert!(capped.iter().all(|s| (*s - 0.25).abs() < 1e-6));
+        assert_eq!(resample_out_len(48_000, 48_000, 16_000, WAV_MAX_FRAMES_16K), 16_000);
+        assert_eq!(resample_out_len(1, 16_000, 16_000, WAV_MAX_FRAMES_16K), 1);
+        // Downsample to a tiny rate stays tiny (64 frames at 384 kHz < 1 s).
+        assert_eq!(resample_out_len(64, 384_000, 1, 1_000), 1);
+        // Overflowing inputs never ask for a huge vector.
+        assert_eq!(resample_out_len(usize::MAX, 1, 384_000, 100), 100);
+        assert_eq!(resample_out_len(usize::MAX, 0, 1, 100), 100);
     }
 
     #[test]
@@ -521,5 +675,110 @@ mod tests {
         let v: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
         assert_eq!(v, vec![i16::MAX, -i16::MAX]);
         assert!(wav_bytes_mono_16k(&[], 16_000).is_ok());
+    }
+
+    fn spec(rate: u32, channels: u16, bits: u16, fmt: hound::SampleFormat) -> hound::WavSpec {
+        hound::WavSpec {
+            channels,
+            sample_rate: rate,
+            bits_per_sample: bits,
+            sample_format: fmt,
+        }
+    }
+
+    #[test]
+    fn wav_header_validation_rejects_hostile_values() {
+        let ok = spec(16_000, 1, 16, hound::SampleFormat::Int);
+        assert_eq!(validate_wav_spec(&ok, 16_000), Ok(()));
+        assert_eq!(validate_wav_spec(&ok, 16_000 * 60 * 60), Ok(()));
+        assert_eq!(
+            validate_wav_spec(&ok, 16_000 * 60 * 60 + 1),
+            Err(WavError::TooLong {
+                frames: 16_000 * 60 * 60 + 1,
+                seconds: 3601
+            })
+        );
+
+        // Zero rate is the REL-10 OOM trigger; > 384 kHz is rejected too.
+        assert_eq!(
+            validate_wav_spec(&spec(0, 1, 16, hound::SampleFormat::Int), 0),
+            Err(WavError::SampleRate(0))
+        );
+        assert_eq!(
+            validate_wav_spec(&spec(384_001, 1, 16, hound::SampleFormat::Int), 0),
+            Err(WavError::SampleRate(384_001))
+        );
+        assert_eq!(
+            validate_wav_spec(&spec(384_000, 1, 16, hound::SampleFormat::Int), 0),
+            Ok(())
+        );
+
+        // Channel count and bit depth.
+        assert_eq!(
+            validate_wav_spec(&spec(16_000, 0, 16, hound::SampleFormat::Int), 0),
+            Err(WavError::Channels(0))
+        );
+        assert_eq!(
+            validate_wav_spec(&spec(16_000, 9, 16, hound::SampleFormat::Int), 0),
+            Err(WavError::Channels(9))
+        );
+        assert_eq!(
+            validate_wav_spec(&spec(16_000, 8, 16, hound::SampleFormat::Int), 0),
+            Ok(())
+        );
+        assert!(matches!(
+            validate_wav_spec(&spec(16_000, 1, 24, hound::SampleFormat::Int), 0),
+            Err(WavError::UnsupportedFormat { bits: 24, .. })
+        ));
+        assert!(matches!(
+            validate_wav_spec(&spec(16_000, 1, 8, hound::SampleFormat::Int), 0),
+            Err(WavError::UnsupportedFormat { bits: 8, .. })
+        ));
+        assert_eq!(
+            validate_wav_spec(&spec(16_000, 1, 32, hound::SampleFormat::Float), 0),
+            Ok(())
+        );
+
+        // Decoded sample cap: 8 channels at 16 kHz for an hour exceeds the cap
+        // even though the duration is within the hour limit.
+        let wide = spec(16_000, 8, 16, hound::SampleFormat::Int);
+        assert!(matches!(
+            validate_wav_spec(&wide, 16_000 * 60 * 60),
+            Err(WavError::TooLong { .. })
+        ));
+    }
+
+    #[test]
+    fn load_wav_rejects_a_zero_rate_file() {
+        // Hand-build a WAV header whose format chunk claims 0 Hz (hound's own
+        // writer refuses a zero rate, so write the bytes directly).
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // 0 Hz
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // byte rate
+        bytes.extend_from_slice(&2u16.to_le_bytes()); // block align
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let path = std::env::temp_dir().join(format!(
+            "dictflow-zero-rate-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let result = load_wav_mono_16k(&path);
+        let _ = std::fs::remove_file(&path);
+        let err = result.expect_err("zero sample rate must be rejected");
+        assert!(err.to_string().contains("sample rate 0"), "{err:#}");
+        assert!(validate_wav_file(&std::env::temp_dir().join("does-not-exist.wav")).is_err());
     }
 }

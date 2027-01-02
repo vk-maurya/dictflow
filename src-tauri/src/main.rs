@@ -178,6 +178,11 @@ pub fn run() {
 
             let mut st = AppState::new(data_dir);
             st.load_settings();
+            // macOS: recover the user's Globe/Fn preference if a previous run
+            // crashed before its exit restore, and install the panic hook that
+            // attempts a restore on the next crash (SEC-11).
+            #[cfg(target_os = "macos")]
+            crate::hotkey::prepare_globe_persistence(&st.data_dir);
             st.load_history();
             st.stats = crate::stats::UsageStats::load(&st.data_dir);
             st.seed_stats_from_history();
@@ -397,6 +402,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building DictFlow")
         .run(|app, event| {
+            // macOS: put the user's Globe/Fn preference and HID mapping back on
+            // a clean exit (SEC-11). Also attempted by the panic hook.
+            #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Exit = &event {
                 crate::hotkey::restore_globe_action();
             }

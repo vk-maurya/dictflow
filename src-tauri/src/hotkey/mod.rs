@@ -57,9 +57,17 @@ pub(crate) fn set_fn_mode(key: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn restore_globe_action() {
-    #[cfg(target_os = "macos")]
     macos::restore_globe_action();
+}
+
+/// Startup recovery for a Globe/Fn backup left by a crash (SEC-11).
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_globe_persistence(data_dir: &std::path::Path) {
+    macos::set_globe_data_dir(data_dir);
+    macos::recover_globe_on_startup();
+    macos::install_globe_panic_hook();
 }
 
 /// After TCC is granted, try again to attach CGEventTap / Fn tap.

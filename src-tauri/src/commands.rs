@@ -1042,6 +1042,30 @@ pub(crate) fn clear_history(state: State<'_, Mutex<AppState>>) {
     s.save_history();
 }
 
+/// Strict shape for a recording file name handed back to the webview: a plain
+/// basename ending in `.wav` (SEC-08). A path separator, drive, `..`, NUL, or
+/// anything outside `[A-Za-z0-9._-]` is rejected before any filesystem access.
+pub(crate) fn valid_audio_file_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 || !name.ends_with(".wav") {
+        return false;
+    }
+    let stem = &name[..name.len() - 4];
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && name.matches('.').count() == 1
+}
+
+/// The file-name component of a stored history audio path, if it is a plain
+/// `.wav` file name. Used as a best-effort allow-list for playback.
+pub(crate) fn history_audio_name(audio_path: &str) -> Option<String> {
+    let p = Path::new(audio_path);
+    let name = p.file_name()?.to_str()?.to_owned();
+    valid_audio_file_name(&name).then_some(name)
+}
+
 /// Read a recording back for in-app playback. Takes only a file *name* and
 /// resolves it inside the recordings dir — never an arbitrary path.
 #[tauri::command]
@@ -1049,10 +1073,28 @@ pub(crate) fn read_audio_file(
     state: State<'_, Mutex<AppState>>,
     name: String,
 ) -> Result<Vec<u8>, String> {
-    if name.contains(['/', '\\', ':']) || name.contains("..") {
+    if !valid_audio_file_name(&name) {
         return Err("invalid file name".to_owned());
     }
     let s = state.lock().unwrap();
+    // Best-effort allow-list: the name must belong to a history item's audio
+    // path. Only enforced when the history actually records audio paths, so a
+    // fresh/corrupt history file cannot lock the user out of playback; the
+    // strict name pattern above is the hard guard either way.
+    let mut allow_list_known = false;
+    let mut in_history = false;
+    for h in &s.history {
+        if let Some(n) = h.audio_path.as_deref().and_then(history_audio_name) {
+            allow_list_known = true;
+            if n == name {
+                in_history = true;
+                break;
+            }
+        }
+    }
+    if allow_list_known && !in_history {
+        return Err("audio file not found".to_owned());
+    }
     let path = s.data_dir.join("recordings").join(&name);
     if !path.is_file() {
         return Err("audio file not found".to_owned());
@@ -1226,12 +1268,42 @@ pub(crate) fn export_dictionary(
     Ok(format!("exported {} rules → {path}", entries.len()))
 }
 
+/// Largest dictionary JSON `import_dictionary` will read (SEC-08). A full
+/// 1000-rule dictionary is far below this.
+pub(crate) const MAX_DICTIONARY_IMPORT_BYTES: u64 = 1024 * 1024;
+const MAX_DICTIONARY_FIELD_CHARS: usize = 4096;
+
 #[tauri::command]
 pub(crate) fn import_dictionary(
     state: State<'_, Mutex<AppState>>,
     path: String,
 ) -> Result<Vec<text::DictionaryEntry>, String> {
-    let bytes = std::fs::read(&path).map_err(|e| format!("read file: {e}"))?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("read file: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a DictFlow dictionary file".to_owned());
+    }
+    if meta.len() > MAX_DICTIONARY_IMPORT_BYTES {
+        return Err(format!(
+            "dictionary file is too large ({} MB max)",
+            MAX_DICTIONARY_IMPORT_BYTES / (1024 * 1024)
+        ));
+    }
+    // Read at most the cap even if the file grew after the metadata check.
+    let bytes = {
+        use std::io::Read;
+        let file = std::fs::File::open(&path).map_err(|e| format!("read file: {e}"))?;
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_DICTIONARY_IMPORT_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read file: {e}"))?;
+        if buf.len() as u64 > MAX_DICTIONARY_IMPORT_BYTES {
+            return Err(format!(
+                "dictionary file is too large ({} MB max)",
+                MAX_DICTIONARY_IMPORT_BYTES / (1024 * 1024)
+            ));
+        }
+        buf
+    };
     let mut entries: Vec<text::DictionaryEntry> =
         serde_json::from_slice(&bytes).map_err(|_| "not a DictFlow dictionary file".to_owned())?;
     if entries.len() > 1000 {
@@ -1241,6 +1313,11 @@ pub(crate) fn import_dictionary(
         e.trigger = e.trigger.trim().to_owned();
         if e.trigger.is_empty() {
             return Err("dictionary file contains an empty trigger".to_owned());
+        }
+        if e.trigger.chars().count() > MAX_DICTIONARY_FIELD_CHARS
+            || e.replacement.chars().count() > MAX_DICTIONARY_FIELD_CHARS
+        {
+            return Err("dictionary rule is too long".to_owned());
         }
         e.id = new_id("d");
     }
@@ -1334,18 +1411,33 @@ pub(crate) fn set_provider_secrets(
     llm_api_key: Option<String>,
 ) -> Result<ProviderStatus, String> {
     let dir = state.lock().unwrap().data_dir.clone();
-    let mut s = polish::load_secrets(&dir);
+    // A key containing `…` is the masked placeholder the UI shows for an
+    // already-stored key: leave the stored value untouched. An empty string
+    // clears the stored key (SEC-06: explicit clear/rotation path). `None`
+    // means "unchanged".
+    let mut clear_audio = false;
+    let mut clear_llm = false;
+    let mut s = polish::Secrets::default();
     if let Some(k) = audio_api_key {
-        if !k.trim().is_empty() && !k.contains('…') {
-            s.audio_api_key = k.trim().to_owned();
+        if k.trim().is_empty() {
+            clear_audio = true;
+        } else if !k.contains('…') {
+            s.audio_api_key = polish::sanitize_api_key(&k)?;
         }
     }
     if let Some(k) = llm_api_key {
-        if !k.trim().is_empty() && !k.contains('…') {
-            s.llm_api_key = k.trim().to_owned();
+        if k.trim().is_empty() {
+            clear_llm = true;
+        } else if !k.contains('…') {
+            s.llm_api_key = polish::sanitize_api_key(&k)?;
         }
     }
-    polish::save_secrets(&dir, &s).map_err(|e| e.to_string())?;
+    if clear_audio || clear_llm {
+        polish::clear_secrets(&dir, clear_audio, clear_llm).map_err(|e| e.to_string())?;
+    }
+    if !s.audio_api_key.is_empty() || !s.llm_api_key.is_empty() {
+        polish::save_secrets(&dir, &s).map_err(|e| e.to_string())?;
+    }
     Ok(get_provider_status(state))
 }
 
@@ -1358,11 +1450,11 @@ pub(crate) fn test_llm(state: State<'_, Mutex<AppState>>) -> Result<String, Stri
     let cfg = polish_cfg(&settings, &dir);
     if cfg.llm_backend == "s1_mini" {
         let base = runtime
-            .ensure(&dir, cfg.llm_timeout_ms.max(15_000))
+            .ensure(&dir, polish::safe_timeout_ms(cfg.llm_timeout_ms).max(15_000))
             .map_err(|e| format!("{e:#}"))?;
         return polish::polish_s1(
             &base,
-            cfg.llm_timeout_ms.max(15_000),
+            polish::safe_timeout_ms(cfg.llm_timeout_ms).max(15_000),
             &cfg.s1_styling,
             &cfg.s1_structure,
             &cfg.s1_context,
@@ -1380,7 +1472,7 @@ pub(crate) fn test_llm(state: State<'_, Mutex<AppState>>) -> Result<String, Stri
         preset: &cfg.llm_preset,
         custom_prompt: &cfg.llm_custom_prompt,
         temperature: cfg.llm_temperature,
-        timeout_ms: cfg.llm_timeout_ms.max(25_000),
+        timeout_ms: polish::safe_timeout_ms(cfg.llm_timeout_ms).max(25_000),
         text: SAMPLE,
     }) {
         Ok(Some(text)) => Ok(format!("Cleanup responded: {}", truncate(&text, 500))),
@@ -1430,7 +1522,7 @@ pub(crate) async fn test_audio_api(app: tauri::AppHandle) -> Result<String, Stri
     let base = cfg.audio_api_base.clone();
     let key = cfg.audio_api_key.clone();
     let model = cfg.audio_api_model.clone();
-    let timeout = cfg.llm_timeout_ms.max(15_000);
+    let timeout = polish::safe_timeout_ms(cfg.llm_timeout_ms).max(15_000);
     let result = tokio::task::spawn_blocking(move || {
         polish::transcribe_openai(&base, &key, &model, timeout, &bytes)
     })
@@ -1465,6 +1557,42 @@ pub(crate) fn get_settings(state: State<'_, Mutex<AppState>>) -> Settings {
     s.settings.clone()
 }
 
+/// Bounds for the LLM request settings (REL-09). `set_settings` rejects values
+/// outside these, and `polish_cfg`/the HTTP client clamp defensively as well.
+pub(crate) const LLM_TIMEOUT_MIN_MS: u64 = polish::MIN_TIMEOUT_MS;
+pub(crate) const LLM_TIMEOUT_MAX_MS: u64 = polish::MAX_TIMEOUT_MS;
+pub(crate) const LLM_TEMPERATURE_MAX: f32 = 2.0;
+pub(crate) const MAX_LANGUAGE_CHARS: usize = 16;
+
+/// `auto` or a BCP-47-ish tag of 2–16 ASCII letters/hyphens (e.g. `en`, `en-US`).
+pub(crate) fn valid_language(l: &str) -> bool {
+    if l == "auto" {
+        return true;
+    }
+    let len = l.len();
+    (2..=MAX_LANGUAGE_CHARS).contains(&len)
+        && l.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+        && l.starts_with(|c: char| c.is_ascii_alphabetic())
+        && l.ends_with(|c: char| c.is_ascii_alphabetic())
+        && !l.contains("--")
+}
+
+/// Validates the numeric LLM fields. Returns an error for invalid values
+/// instead of silently rewriting them, so the UI can show what was rejected.
+pub(crate) fn validate_llm_settings(timeout_ms: u64, temperature: f32) -> Result<(), String> {
+    if !(LLM_TIMEOUT_MIN_MS..=LLM_TIMEOUT_MAX_MS).contains(&timeout_ms) {
+        return Err(format!(
+            "llm_timeout_ms must be between {LLM_TIMEOUT_MIN_MS} and {LLM_TIMEOUT_MAX_MS} ms"
+        ));
+    }
+    if !temperature.is_finite() || !(0.0..=LLM_TEMPERATURE_MAX).contains(&temperature) {
+        return Err(format!(
+            "llm_temperature must be a number between 0 and {LLM_TEMPERATURE_MAX}"
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) fn set_settings(
     app: tauri::AppHandle,
@@ -1475,6 +1603,11 @@ pub(crate) fn set_settings(
         return Err(format!("unknown model: {}", settings.model_id));
     }
     let mut settings = settings;
+    validate_llm_settings(settings.llm_timeout_ms, settings.llm_temperature)?;
+    settings.language = settings.language.trim().to_owned();
+    if !valid_language(&settings.language) {
+        return Err(format!("invalid language: {}", settings.language));
+    }
     settings.hotkey_key = normalize_talk_key(&settings.hotkey_key);
     if hotkey_vks(&settings.hotkey_key).is_none() && settings.hotkey_key != "CtrlAltSpace" {
         return Err(format!("unknown talk key: {}", settings.hotkey_key));
@@ -1881,6 +2014,92 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn audio_file_names_are_strictly_validated() {
+        assert!(valid_audio_file_name("rec-1700000000000.wav"));
+        assert!(valid_audio_file_name("file-123-456-789.wav"));
+        assert!(valid_audio_file_name("A_b-c.wav"));
+        assert!(!valid_audio_file_name("A_b-c.0.wav")); // only the .wav dot is allowed
+        assert!(!valid_audio_file_name(""));
+        assert!(!valid_audio_file_name(".wav"));
+        assert!(!valid_audio_file_name("..wav"));
+        assert!(!valid_audio_file_name("../rec.wav"));
+        assert!(!valid_audio_file_name("..\\rec.wav"));
+        assert!(!valid_audio_file_name("C:\\x.wav"));
+        assert!(!valid_audio_file_name("sub/rec.wav"));
+        assert!(!valid_audio_file_name("rec.WAV")); // extension must be lowercase `.wav`
+        assert!(!valid_audio_file_name("rec.mp3"));
+        assert!(!valid_audio_file_name("rec.wav\0"));
+        assert!(!valid_audio_file_name("rec 1.wav"));
+        assert!(!valid_audio_file_name("rec.1.wav"));
+        assert!(!valid_audio_file_name(&format!("{}.wav", "a".repeat(125))));
+        assert!(valid_audio_file_name(&format!("{}.wav", "a".repeat(124))));
+    }
+
+    #[test]
+    fn history_audio_name_strips_directories() {
+        assert_eq!(
+            history_audio_name("/home/u/.local/share/dictflow/recordings/rec-1.wav").as_deref(),
+            Some("rec-1.wav")
+        );
+        assert_eq!(
+            history_audio_name("C:/Users/u/AppData/recordings/file-9.wav").as_deref(),
+            Some("file-9.wav")
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            history_audio_name("C:\\Users\\u\\AppData\\recordings\\file-9.wav").as_deref(),
+            Some("file-9.wav")
+        );
+        assert_eq!(history_audio_name("/tmp/other.wav/missing"), None);
+        assert_eq!(history_audio_name(""), None);
+        assert_eq!(history_audio_name("no-extension"), None);
+    }
+
+    #[test]
+    fn language_validation() {
+        assert!(valid_language("auto"));
+        assert!(valid_language("en"));
+        assert!(valid_language("en-US"));
+        assert!(valid_language("zh-Hant-TW"));
+        assert!(valid_language("pt-BR"));
+        assert!(!valid_language(""));
+        assert!(!valid_language("e"));
+        assert!(!valid_language("en_US"));
+        assert!(!valid_language("en us"));
+        assert!(!valid_language("-en"));
+        assert!(!valid_language("en-"));
+        assert!(!valid_language("en--US"));
+        assert!(!valid_language("en1"));
+        assert!(!valid_language("englishlanguagexy")); // 17 chars
+        assert!(!valid_language("日本語"));
+        assert!(!valid_language("en\n"));
+    }
+
+    #[test]
+    fn llm_settings_are_validated_not_silently_rewritten() {
+        assert!(validate_llm_settings(1_000, 0.0).is_ok());
+        assert!(validate_llm_settings(120_000, 2.0).is_ok());
+        assert!(validate_llm_settings(8_000, 0.2).is_ok());
+        assert!(validate_llm_settings(999, 0.2).is_err());
+        assert!(validate_llm_settings(0, 0.2).is_err());
+        assert!(validate_llm_settings(120_001, 0.2).is_err());
+        assert!(validate_llm_settings(u64::MAX, 0.2).is_err());
+        assert!(validate_llm_settings(8_000, -0.1).is_err());
+        assert!(validate_llm_settings(8_000, 2.01).is_err());
+        assert!(validate_llm_settings(8_000, f32::NAN).is_err());
+        assert!(validate_llm_settings(8_000, f32::INFINITY).is_err());
+        assert!(validate_llm_settings(8_000, f32::NEG_INFINITY).is_err());
+        // Defensive clamps used by the client layer (polish.rs).
+        assert_eq!(polish::safe_timeout_ms(0), LLM_TIMEOUT_MIN_MS);
+        assert_eq!(polish::safe_timeout_ms(u64::MAX), LLM_TIMEOUT_MAX_MS);
+        assert_eq!(polish::safe_timeout_ms(8_000), 8_000);
+        assert_eq!(polish::safe_temperature(-1.0), 0.0);
+        assert_eq!(polish::safe_temperature(9.0), 2.0);
+        assert_eq!(polish::safe_temperature(f32::NAN), 0.2);
+        assert_eq!(polish::safe_temperature(f32::INFINITY), 0.2);
     }
 
     #[test]

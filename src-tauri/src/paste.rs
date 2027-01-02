@@ -74,6 +74,12 @@ pub(crate) struct SelectionRead {
     pub after: Option<String>,
 }
 
+/// What the clipboard holds right now, as text (for the restore decision).
+/// `None` when it is not text or cannot be read (e.g. an image).
+pub(crate) fn clipboard_text_now() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
 pub(crate) fn capture_selection(app: &tauri::AppHandle) -> anyhow::Result<SelectionRead> {
     let mut cb = arboard::Clipboard::new().context("open clipboard")?;
     let snapshot = ClipboardSnapshot::capture(&mut cb);
