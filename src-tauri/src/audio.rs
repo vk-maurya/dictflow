@@ -101,26 +101,32 @@ pub(crate) fn open_input_named(name: &str) -> anyhow::Result<cpal::Device> {
     host.default_input_device().context(hint)
 }
 
-/// Downmix interleaved multi-channel samples to mono by averaging every frame
-/// of `channels` samples.
+/// Downmix interleaved multi-channel samples into `out` as mono, averaging
+/// every frame of `channels` samples.
 ///
-/// The output holds one sample per input frame (`len / channels`), so the
-/// frame count and timing at the device sample rate are preserved. A trailing
-/// partial frame, if the callback ever delivers one, is dropped. `channels <= 1`
-/// is an identity copy (the mono fast path).
-fn downmix_interleaved<I>(samples: I, channels: usize) -> Vec<f32>
+/// One mono sample is pushed per input frame, so the frame count and timing at
+/// the device sample rate are preserved. A trailing partial frame, if the
+/// callback ever delivers one, is dropped. `channels <= 1` is an identity copy
+/// (the mono fast path). Samples are written straight into `out` — in the
+/// capture path that is the locked recording buffer — so no temporary `Vec` is
+/// allocated while the mutex is held.
+///
+/// Averaging (rather than summing) attenuates a stereo device by 6 dB when only
+/// one channel carries signal, which can push quiet speech below
+/// `SILENCE_PEAK`. This matches `text::load_wav_mono_16k`'s downmix, so the
+/// capture and decode paths stay consistent; keep it in mind for hardware
+/// checks with a one-channel-active USB interface or mic array.
+fn downmix_into<I>(samples: I, channels: usize, out: &mut Vec<f32>)
 where
-    I: IntoIterator<Item = f32>,
+    I: Iterator<Item = f32>,
 {
-    let iter = samples.into_iter();
     if channels <= 1 {
-        return iter.collect();
+        out.extend(samples);
+        return;
     }
-    let (lower, _) = iter.size_hint();
-    let mut out = Vec::with_capacity(lower / channels);
     let mut sum = 0.0f32;
     let mut filled = 0usize;
-    for sample in iter {
+    for sample in samples {
         sum += sample;
         filled += 1;
         if filled == channels {
@@ -129,6 +135,30 @@ where
             filled = 0;
         }
     }
+}
+
+/// Convert one callback's interleaved samples to mono and push them onto the
+/// locked recording buffer. Shared by the F32, I16 and U16 capture callbacks so
+/// the mono fast path and the downmix path cannot drift apart.
+fn append_mono<S>(out: &mut Vec<f32>, data: &[S], channels: usize, to_f32: impl Fn(&S) -> f32) {
+    if channels <= 1 {
+        out.extend(data.iter().map(to_f32));
+    } else {
+        downmix_into(data.iter().map(to_f32), channels, out);
+    }
+}
+
+/// Collecting wrapper around [`downmix_into`], used by the unit tests.
+#[cfg(test)]
+fn downmix_interleaved<I>(samples: I, channels: usize) -> Vec<f32>
+where
+    I: IntoIterator<Item = f32>,
+{
+    let iter = samples.into_iter();
+    let (lower, _) = iter.size_hint();
+    let cap = if channels <= 1 { lower } else { lower / channels };
+    let mut out = Vec::with_capacity(cap);
+    downmix_into(iter, channels, &mut out);
     out
 }
 
@@ -161,11 +191,7 @@ fn run_capture(
                     &config,
                     move |data: &[f32], _| {
                         let mut lock = writer.lock().unwrap();
-                        if channels <= 1 {
-                            lock.extend_from_slice(data);
-                        } else {
-                            lock.extend(downmix_interleaved(data.iter().copied(), channels));
-                        }
+                        append_mono(&mut lock, data, channels, |s| *s);
                     },
                     {
                         let flag = flag.clone();
@@ -184,12 +210,7 @@ fn run_capture(
                     &config,
                     move |data: &[i16], _| {
                         let mut lock = writer.lock().unwrap();
-                        let to_f32 = |s: &i16| *s as f32 / i16::MAX as f32;
-                        if channels <= 1 {
-                            lock.extend(data.iter().map(to_f32));
-                        } else {
-                            lock.extend(downmix_interleaved(data.iter().map(to_f32), channels));
-                        }
+                        append_mono(&mut lock, data, channels, |s| *s as f32 / i16::MAX as f32);
                     },
                     move |err| {
                         log::warn!("audio stream error: {err}");
@@ -205,12 +226,9 @@ fn run_capture(
                     &config,
                     move |data: &[u16], _| {
                         let mut lock = writer.lock().unwrap();
-                        let to_f32 = |s: &u16| (*s as f32 / u16::MAX as f32) * 2.0 - 1.0;
-                        if channels <= 1 {
-                            lock.extend(data.iter().map(to_f32));
-                        } else {
-                            lock.extend(downmix_interleaved(data.iter().map(to_f32), channels));
-                        }
+                        append_mono(&mut lock, data, channels, |s| {
+                            (*s as f32 / u16::MAX as f32) * 2.0 - 1.0
+                        });
                     },
                     move |err| {
                         log::warn!("audio stream error: {err}");
@@ -531,6 +549,94 @@ mod tests {
         assert!((out[0] - 0.3).abs() < 1e-6);
     }
 
+    /// Removes its WAV file on drop, so a failing assertion or panic in a test
+    /// does not leave the file behind in `temp_dir()`.
+    struct TempWav(PathBuf);
+
+    impl TempWav {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "dictflow-{label}-{}-{nanos}.wav",
+                std::process::id()
+            ));
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempWav {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn append_mono_f32_mono_is_copy() {
+        let mut out = vec![0.5f32]; // pre-existing samples must be kept
+        append_mono(&mut out, &[0.25f32, -0.5, 0.75], 1, |s| *s);
+        assert_eq!(out, vec![0.5, 0.25, -0.5, 0.75]);
+    }
+
+    #[test]
+    fn append_mono_f32_stereo_downmixes_in_place() {
+        let mut out = vec![0.1f32];
+        append_mono(&mut out, &[0.8f32, 0.4, -0.6, -0.2], 2, |s| *s);
+        assert_eq!(out.len(), 3, "existing sample + one per input frame");
+        assert!((out[0] - 0.1).abs() < 1e-6);
+        assert!((out[1] - 0.6).abs() < 1e-6);
+        assert!((out[2] - (-0.4)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn append_mono_i16_stereo_scales_and_downmixes() {
+        let mut out = Vec::new();
+        let stereo: [i16; 4] = [i16::MAX, 0, i16::MIN, i16::MIN];
+        append_mono(&mut out, &stereo, 2, |s| *s as f32 / i16::MAX as f32);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 1e-4, "L=+full, R=0 → +0.5");
+        assert!((out[1] - (-1.0)).abs() < 1e-4, "L=R=full-negative → -1.0");
+    }
+
+    #[test]
+    fn append_mono_u16_stereo_scales_and_downmixes() {
+        let mut out = Vec::new();
+        // u16 mid (32768) → 0.0; above mid (49152) → +0.5; max → +1.0.
+        let stereo: [u16; 6] = [49_152, 32_768, 65_535, 32_768, 0, 65_535];
+        append_mono(&mut out, &stereo, 2, |s| {
+            (*s as f32 / u16::MAX as f32) * 2.0 - 1.0
+        });
+        assert_eq!(out.len(), 3);
+        assert!((out[0] - 0.25).abs() < 1e-3, "+0.5 and 0 → +0.25");
+        assert!((out[1] - 0.5).abs() < 1e-3, "+1.0 and 0 → +0.5");
+        assert!((out[2] - 0.0).abs() < 1e-3, "-1.0 and +1.0 → 0.0");
+    }
+
+    #[test]
+    fn append_mono_u16_mono_is_copy() {
+        let mut out = Vec::new();
+        append_mono(&mut out, &[32_768u16, 65_535], 1, |s| {
+            (*s as f32 / u16::MAX as f32) * 2.0 - 1.0
+        });
+        assert_eq!(out.len(), 2);
+        assert!(out[0].abs() < 1e-3);
+        assert!((out[1] - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn append_mono_drops_trailing_partial_frame() {
+        let mut out = Vec::new();
+        append_mono(&mut out, &[0.2f32, 0.4, 0.6], 2, |s| *s);
+        assert_eq!(out.len(), 1);
+        assert!((out[0] - 0.3).abs() < 1e-6);
+    }
+
     #[test]
     fn downmixed_stereo_writes_mono_wav_at_device_rate() {
         // Simulate a 48 kHz stereo input: 4800 frames → 0.1 s of mono at 48 kHz
@@ -545,19 +651,17 @@ mod tests {
         let mono = downmix_interleaved(stereo.iter().copied(), 2);
         assert_eq!(mono.len(), frames);
 
-        let path = std::env::temp_dir().join(format!(
-            "dictflow-downmix-test-{}.wav",
-            std::process::id()
-        ));
-        text::write_wav_mono_16k(&path, &mono, 48_000).unwrap();
-        let reader = hound::WavReader::open(&path).unwrap();
+        let wav = TempWav::new("downmix-test");
+        let path = wav.path();
+        text::write_wav_mono_16k(path, &mono, 48_000).unwrap();
+        let reader = hound::WavReader::open(path).unwrap();
         let spec = reader.spec();
         assert_eq!(spec.channels, 1);
         assert_eq!(spec.sample_rate, 48_000);
         assert_eq!(reader.len() as usize, frames);
 
-        let back = text::load_wav_mono_16k(&path).unwrap();
+        let back = text::load_wav_mono_16k(path).unwrap();
         assert_eq!(back.len(), 1_600);
-        let _ = std::fs::remove_file(&path);
+        // `wav` drops here and removes the file, including on assertion failure.
     }
 }
