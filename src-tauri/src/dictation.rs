@@ -42,6 +42,76 @@ pub(crate) struct CommittedEvent {
     chip_ms: u64,
 }
 
+/// Machine-readable result of `toggle_recording` / `stop_transcribe`.
+///
+/// The UI switches on `outcome` instead of matching English prefixes in
+/// `message`, so wording can change without silently altering the dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DictationOutcome {
+    /// Recording started; nothing transcribed yet.
+    Recording,
+    /// Transcript filed in history and pasted into the focused app.
+    Pasted,
+    /// Transcript filed in history, but not pasted (auto-paste off).
+    Transcribed,
+    /// Transcript filed in history, but the paste into the focused app failed.
+    PasteFailed,
+    /// Nothing was filed in history (cleanup emptied the transcript).
+    NothingToPaste,
+}
+
+/// Reply of `toggle_recording`. `message` is logged and crosses IPC, so it must
+/// stay content-free: the transcript itself reaches history and the committed
+/// event, and status lines carry only counts.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DictationReply {
+    pub(crate) outcome: DictationOutcome,
+    pub(crate) message: String,
+}
+
+impl DictationReply {
+    fn new(outcome: DictationOutcome, message: String) -> Self {
+        Self { outcome, message }
+    }
+}
+
+/// Log lines use this, so `log::info!("dictation: {reply}")` stays content-free.
+impl std::fmt::Display for DictationReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Status when the transcript reached history but auto-paste is off.
+fn auto_paste_off_reply(chars: usize) -> DictationReply {
+    DictationReply::new(
+        DictationOutcome::Transcribed,
+        format!("transcribed (auto-paste off): {chars} chars"),
+    )
+}
+
+/// Status when the transcript reached history but the paste failed. The message
+/// deliberately does not start with "transcribed" so it is never mistaken for
+/// the success line by a human or a prefix matcher.
+fn paste_result_reply(pasted: Result<(), String>, chars: usize) -> DictationReply {
+    match pasted {
+        Ok(()) => DictationReply::new(DictationOutcome::Pasted, format!("pasted: {chars} chars")),
+        Err(e) => DictationReply::new(
+            DictationOutcome::PasteFailed,
+            format!("paste failed: {e} ({chars} chars; transcript saved to history)"),
+        ),
+    }
+}
+
+/// Status when cleanup removed the whole transcript.
+fn nothing_to_paste_reply() -> DictationReply {
+    DictationReply::new(
+        DictationOutcome::NothingToPaste,
+        "nothing to paste after cleanup".to_owned(),
+    )
+}
+
 pub(crate) fn committed(text: String) -> CommittedEvent {
     CommittedEvent {
         text,
@@ -137,7 +207,7 @@ pub(crate) fn spawn_record_ticker(app: tauri::AppHandle) {
                 session::SessionTick::Cap => {
                     let st: State<'_, Mutex<AppState>> = app.state();
                     match stop_transcribe(&app, st).await {
-                        Ok(msg) => log::info!("session cap: {msg}"),
+                        Ok(reply) => log::info!("session cap: {reply}"),
                         Err(e) => log::error!("session cap stop failed: {e}"),
                     }
                     break;
@@ -312,7 +382,7 @@ pub(crate) fn last_text(state: &AppState) -> Option<String> {
 pub(crate) async fn toggle_recording(
     app: tauri::AppHandle,
     state: State<'_, Mutex<AppState>>,
-) -> Result<String, String> {
+) -> Result<DictationReply, String> {
     remember_paste_target(&app);
     if state.lock().unwrap().transcribing {
         return Err("a transcription is already in progress".to_owned());
@@ -326,7 +396,10 @@ pub(crate) async fn toggle_recording(
         emit_device_fallback(&app, preferred.as_deref(), &choice);
         let _ = app.emit("dictflow://recording", true);
         spawn_record_ticker(app.clone());
-        return Ok("recording… press hotkey again to transcribe".to_owned());
+        return Ok(DictationReply::new(
+            DictationOutcome::Recording,
+            "recording… press hotkey again to transcribe".to_owned(),
+        ));
     }
     stop_transcribe(&app, state).await
 }
@@ -336,7 +409,7 @@ pub(crate) async fn toggle_recording(
 pub(crate) async fn stop_transcribe(
     app: &tauri::AppHandle,
     state: State<'_, Mutex<AppState>>,
-) -> Result<String, String> {
+) -> Result<DictationReply, String> {
     // Snapshot everything the heavy work needs, then release the lock.
     let (input, parakeet, duration_secs, history_model, audio, cleanup, segments) = {
         let mut s = state.lock().unwrap();
@@ -397,7 +470,7 @@ pub(crate) async fn stop_transcribe(
     let text = result.text.clone();
     if text.is_empty() {
         let _ = std::fs::remove_file(&wav_for_cleanup);
-        return Ok("nothing to paste after cleanup".to_owned());
+        return Ok(nothing_to_paste_reply());
     }
 
     let (auto_paste, saved_target) = {
@@ -420,13 +493,12 @@ pub(crate) async fn stop_transcribe(
     // the transcript itself already reached history (and the committed event).
     let chars = text.chars().count();
     if !auto_paste {
-        return Ok(format!("transcribed (auto-paste off): {chars} chars"));
+        return Ok(auto_paste_off_reply(chars));
     }
     // Pasting must not kill the transcription if the foreground app rejects keys.
-    match paste_text(app, &text, paste_target_for(app, saved_target)) {
-        Ok(()) => Ok(format!("pasted: {chars} chars")),
-        Err(e) => Ok(format!("transcribed (paste failed: {e}): {chars} chars")),
-    }
+    let pasted = paste_text(app, &text, paste_target_for(app, saved_target))
+        .map_err(|e| format!("{e:#}"));
+    Ok(paste_result_reply(pasted, chars))
 }
 
 /// Transcribe an audio file on disk (WAV for now — the loader reads PCM WAV;
@@ -691,5 +763,50 @@ mod tests {
         assert!(take.segments.is_none());
         assert!(take.wav_path.exists());
         let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    // ---- dictation reply format (SEC-07 + structured outcome) ----
+
+    #[test]
+    fn paste_success_reply_is_content_free_and_outcome_pasted() {
+        let reply = paste_result_reply(Ok(()), 42);
+        assert_eq!(reply.outcome, DictationOutcome::Pasted);
+        assert_eq!(reply.message, "pasted: 42 chars");
+        assert!(!reply.message.contains("transcribed"));
+    }
+
+    #[test]
+    fn paste_failure_reply_keeps_failure_outcome_and_message() {
+        let reply = paste_result_reply(Err("access denied".to_owned()), 42);
+        assert_eq!(reply.outcome, DictationOutcome::PasteFailed);
+        assert!(reply.message.contains("access denied"));
+        assert!(reply.message.contains("42 chars"));
+        // The message must not read like the auto-paste-off success line.
+        assert!(!reply.message.starts_with("transcribed"));
+        assert!(!reply.message.starts_with("pasted:"));
+    }
+
+    #[test]
+    fn auto_paste_off_reply_is_transcribed_outcome() {
+        let reply = auto_paste_off_reply(7);
+        assert_eq!(reply.outcome, DictationOutcome::Transcribed);
+        assert_eq!(reply.message, "transcribed (auto-paste off): 7 chars");
+    }
+
+    #[test]
+    fn nothing_to_paste_reply_is_its_own_outcome() {
+        let reply = nothing_to_paste_reply();
+        assert_eq!(reply.outcome, DictationOutcome::NothingToPaste);
+        assert_eq!(reply.message, "nothing to paste after cleanup");
+    }
+
+    #[test]
+    fn outcomes_serialize_as_snake_case() {
+        let json = |outcome| serde_json::to_value(outcome).unwrap();
+        assert_eq!(json(DictationOutcome::Recording), "recording");
+        assert_eq!(json(DictationOutcome::Pasted), "pasted");
+        assert_eq!(json(DictationOutcome::Transcribed), "transcribed");
+        assert_eq!(json(DictationOutcome::PasteFailed), "paste_failed");
+        assert_eq!(json(DictationOutcome::NothingToPaste), "nothing_to_paste");
     }
 }

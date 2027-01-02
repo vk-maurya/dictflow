@@ -6,6 +6,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { error as logError } from "@tauri-apps/plugin-log";
 import { enable as autostartEnable, disable as autostartDisable, isEnabled as autostartIsEnabled } from "@tauri-apps/plugin-autostart";
 import { mockEnabled, mockState } from "./mockPreview";
+import { describeToggleReply, type DictationReply } from "./dictationReply";
 
 // ---------------------------------------------------------------------------
 // Types (mirror src-tauri)
@@ -890,14 +891,16 @@ function paintStatusBits(): void {
 // ---------------------------------------------------------------------------
 
 async function toggleRecord(): Promise<void> {
-  const msg = await call<string>("toggle_recording");
-  if (msg !== null) {
-    // A finished dictation replies with a content-free status ("pasted: N chars")
-    // so no transcript text is logged; show the transcript from history instead.
-    const finished = msg.startsWith("pasted:") || msg.startsWith("transcribed");
+  const reply = await call<DictationReply>("toggle_recording");
+  if (reply !== null) {
+    // The reply is a structured outcome plus a content-free status message
+    // (the transcript itself only reaches history and the committed event).
+    // describeToggleReply reads `outcome`, never the message wording.
     await refreshStatus();
     await refreshHistory();
-    lastResult = finished ? (history[0]?.text ?? msg) : msg;
+    const display = describeToggleReply(reply, history[0]?.text);
+    lastResult = display.lastResult;
+    if (display.errorToast) toast(display.errorToast, "error");
     if (view === "dictate") renderView();
   }
 }

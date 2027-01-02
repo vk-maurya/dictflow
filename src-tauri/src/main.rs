@@ -108,7 +108,7 @@ pub fn run() {
                         tauri::async_runtime::spawn(async move {
                             let state: State<'_, Mutex<AppState>> = app.state();
                             match crate::dictation::toggle_recording(app.clone(), state).await {
-                                Ok(msg) => log::info!("dictation: {msg}"),
+                                Ok(reply) => log::info!("dictation: {reply}"),
                                 Err(e) => log::error!("dictation error: {e}"),
                             }
                         });
@@ -252,7 +252,7 @@ pub fn run() {
                                     if recording {
                                         let st: State<'_, Mutex<AppState>> = hk_app.state();
                                         match crate::dictation::stop_transcribe(&hk_app, st).await {
-                                            Ok(msg) => log::info!("dictation: {msg}"),
+                                            Ok(reply) => log::info!("dictation: {reply}"),
                                             Err(e) => log::error!("dictation error: {e}"),
                                         }
                                     } else {
@@ -282,8 +282,8 @@ pub fn run() {
                                         // Any press stops continuous recording.
                                         let st: State<'_, Mutex<AppState>> = hk_app.state();
                                         match crate::dictation::stop_transcribe(&hk_app, st).await {
-                                            Ok(msg) => {
-                                                log::info!("dictation (double-tap stop): {msg}")
+                                            Ok(reply) => {
+                                                log::info!("dictation (double-tap stop): {reply}")
                                             }
                                             Err(e) => log::error!("dictation error: {e}"),
                                         }
@@ -364,7 +364,7 @@ pub fn run() {
                                     if recording && owned {
                                         let st: State<'_, Mutex<AppState>> = hk_app.state();
                                         match crate::dictation::stop_transcribe(&hk_app, st).await {
-                                            Ok(msg) => log::info!("dictation: {msg}"),
+                                            Ok(reply) => log::info!("dictation: {reply}"),
                                             Err(e) => log::error!("dictation error: {e}"),
                                         }
                                     }
@@ -509,6 +509,24 @@ pub fn run() {
         });
 }
 
+/// True when `name` is one of DictFlow's log files: the active `dictflow.log`
+/// and rotated/dated variants such as the `dictflow_<date>.log` that
+/// tauri-plugin-log's rotator creates (`LOG_DATE_FORMAT` is
+/// `[year]-[month]-[day]_[hour]-[minute]-[second]`), or `dictflow.<n>.log`.
+/// Kept free of `cfg(unix)` so it is unit-tested on every host; only the Unix
+/// permission pass (plus tests) calls it.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_our_log(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".log") else {
+        return false;
+    };
+    match stem.strip_prefix("dictflow") {
+        Some("") => true,
+        Some(rest) => rest.starts_with('_') || rest.starts_with('.'),
+        None => false,
+    }
+}
+
 /// Restrict DictFlow's log files to the owner (0600) on Unix.
 ///
 /// tauri-plugin-log creates the file with the process umask (usually 0644).
@@ -525,10 +543,7 @@ fn restrict_log_file_permissions(app: &tauri::AppHandle) {
         return;
     };
     for entry in entries.flatten() {
-        let is_our_log = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with("dictflow") && name.ends_with(".log"));
+        let is_our_log = entry.file_name().to_str().is_some_and(is_our_log);
         if is_our_log {
             let _ = std::fs::set_permissions(
                 entry.path(),
@@ -540,4 +555,31 @@ fn restrict_log_file_permissions(app: &tauri::AppHandle) {
 
 fn main() {
     run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_our_log;
+
+    #[test]
+    fn is_our_log_matches_active_and_rotated_dictflow_logs() {
+        assert!(is_our_log("dictflow.log"));
+        assert!(is_our_log("dictflow_2027-01-01_22-28-09.log"));
+        assert!(is_our_log("dictflow.1.log"));
+        assert!(is_our_log("dictflow_1.log"));
+    }
+
+    #[test]
+    fn is_our_log_rejects_unrelated_files() {
+        assert!(!is_our_log("other.log"));
+        assert!(!is_our_log("mydictflow.log"));
+        assert!(!is_our_log("dictflow2.log"));
+        assert!(!is_our_log("dictflow-extra.log"));
+        assert!(!is_our_log("dictflow.txt"));
+        assert!(!is_our_log("dictflow_notes.txt"));
+        assert!(!is_our_log("dictflow"));
+        assert!(!is_our_log("dictflow.log.bak"));
+        assert!(!is_our_log("dictflow_2027-01-01_22-28-09.log.bak"));
+        assert!(!is_our_log(""));
+    }
 }
