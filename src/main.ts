@@ -3,9 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import logoUrl from "../assets/logo-512.png";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { attachConsole, error as logError } from "@tauri-apps/plugin-log";
+import { error as logError } from "@tauri-apps/plugin-log";
 import { enable as autostartEnable, disable as autostartDisable, isEnabled as autostartIsEnabled } from "@tauri-apps/plugin-autostart";
 import { mockEnabled, mockState } from "./mockPreview";
+import { describeToggleReply, type DictationReply } from "./dictationReply";
 
 // ---------------------------------------------------------------------------
 // Types (mirror src-tauri)
@@ -890,11 +891,16 @@ function paintStatusBits(): void {
 // ---------------------------------------------------------------------------
 
 async function toggleRecord(): Promise<void> {
-  const msg = await call<string>("toggle_recording");
-  if (msg !== null) {
-    lastResult = msg;
+  const reply = await call<DictationReply>("toggle_recording");
+  if (reply !== null) {
+    // The reply is a structured outcome plus a content-free status message
+    // (the transcript itself only reaches history and the committed event).
+    // describeToggleReply reads `outcome`, never the message wording.
     await refreshStatus();
     await refreshHistory();
+    const display = describeToggleReply(reply, history[0]?.text);
+    lastResult = display.lastResult;
+    if (display.errorToast) toast(display.errorToast, "error");
     if (view === "dictate") renderView();
   }
 }
@@ -2404,7 +2410,9 @@ async function boot(): Promise<void> {
     render();
     return;
   }
-  attachConsole().catch(() => undefined);
+  // No attachConsole(): the Rust logger no longer forwards logs to the webview,
+  // and the console bridge only echoed them into the UI console. logError()
+  // above still sends frontend errors to the plugin-log backend.
   document.addEventListener("contextmenu", (e) => {
     const t = e.target as HTMLElement | null;
     if (t && t.closest("input, textarea, [contenteditable]")) return;

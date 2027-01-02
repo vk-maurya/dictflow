@@ -1171,7 +1171,8 @@ pub(crate) fn copy_last(state: State<'_, Mutex<AppState>>) -> Result<String, Str
         .ok_or_else(|| "nothing to copy — dictate first".to_owned())?;
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.set_text(text.clone()).map_err(|e| e.to_string())?;
-    Ok(format!("copied: {}", truncate(&text, 80)))
+    // Return values are logged, so report only the length — never the text.
+    Ok(format!("copied: {} chars", text.chars().count()))
 }
 
 #[tauri::command]
@@ -1188,7 +1189,8 @@ pub(crate) fn paste_last(
         )
     };
     paste_text(&app, &text, paste_target_for(&app, saved)).map_err(|e| format!("{e:#}"))?;
-    Ok(format!("pasted: {}", truncate(&text, 80)))
+    // Return values are logged, so report only the length — never the text.
+    Ok(format!("pasted: {} chars", text.chars().count()))
 }
 
 #[tauri::command]

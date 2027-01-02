@@ -74,7 +74,9 @@ pub fn run() {
                     tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
                         file_name: Some("dictflow".into()),
                     }),
-                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Webview),
+                    // No Webview target: forwarding logs into the webview let
+                    // anything logged end up in the WebView console. Keep logs
+                    // on stdout + the log file only.
                 ])
                 .build(),
         )
@@ -106,7 +108,7 @@ pub fn run() {
                         tauri::async_runtime::spawn(async move {
                             let state: State<'_, Mutex<AppState>> = app.state();
                             match crate::dictation::toggle_recording(app.clone(), state).await {
-                                Ok(msg) => log::info!("dictation: {msg}"),
+                                Ok(reply) => log::info!("dictation: {reply}"),
                                 Err(e) => log::error!("dictation error: {e}"),
                             }
                         });
@@ -186,6 +188,8 @@ pub fn run() {
             };
             st.load_settings();
             st.load_history();
+            #[cfg(unix)]
+            restrict_log_file_permissions(app.handle());
             st.stats = crate::stats::UsageStats::load(&st.data_dir);
             st.seed_stats_from_history();
             // Warm up the selected Parakeet model in the background so the
@@ -248,7 +252,7 @@ pub fn run() {
                                     if recording {
                                         let st: State<'_, Mutex<AppState>> = hk_app.state();
                                         match crate::dictation::stop_transcribe(&hk_app, st).await {
-                                            Ok(msg) => log::info!("dictation: {msg}"),
+                                            Ok(reply) => log::info!("dictation: {reply}"),
                                             Err(e) => log::error!("dictation error: {e}"),
                                         }
                                     } else {
@@ -278,8 +282,8 @@ pub fn run() {
                                         // Any press stops continuous recording.
                                         let st: State<'_, Mutex<AppState>> = hk_app.state();
                                         match crate::dictation::stop_transcribe(&hk_app, st).await {
-                                            Ok(msg) => {
-                                                log::info!("dictation (double-tap stop): {msg}")
+                                            Ok(reply) => {
+                                                log::info!("dictation (double-tap stop): {reply}")
                                             }
                                             Err(e) => log::error!("dictation error: {e}"),
                                         }
@@ -360,7 +364,7 @@ pub fn run() {
                                     if recording && owned {
                                         let st: State<'_, Mutex<AppState>> = hk_app.state();
                                         match crate::dictation::stop_transcribe(&hk_app, st).await {
-                                            Ok(msg) => log::info!("dictation: {msg}"),
+                                            Ok(reply) => log::info!("dictation: {reply}"),
                                             Err(e) => log::error!("dictation error: {e}"),
                                         }
                                     }
@@ -505,6 +509,77 @@ pub fn run() {
         });
 }
 
+/// True when `name` is one of DictFlow's log files: the active `dictflow.log`
+/// and rotated/dated variants such as the `dictflow_<date>.log` that
+/// tauri-plugin-log's rotator creates (`LOG_DATE_FORMAT` is
+/// `[year]-[month]-[day]_[hour]-[minute]-[second]`), or `dictflow.<n>.log`.
+/// Kept free of `cfg(unix)` so it is unit-tested on every host; only the Unix
+/// permission pass (plus tests) calls it.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_our_log(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".log") else {
+        return false;
+    };
+    match stem.strip_prefix("dictflow") {
+        Some("") => true,
+        Some(rest) => rest.starts_with('_') || rest.starts_with('.'),
+        None => false,
+    }
+}
+
+/// Restrict DictFlow's log files to the owner (0600) on Unix.
+///
+/// tauri-plugin-log creates the file with the process umask (usually 0644).
+/// The plugin has no permission hook, so tighten what exists after plugin setup
+/// has run. Files recreated by rotation pick up the umask again until the next
+/// launch re-tightens them.
+#[cfg(unix)]
+fn restrict_log_file_permissions(app: &tauri::AppHandle) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(dir) = app.path().app_log_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_our_log = entry.file_name().to_str().is_some_and(is_our_log);
+        if is_our_log {
+            let _ = std::fs::set_permissions(
+                entry.path(),
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
+    }
+}
+
 fn main() {
     run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_our_log;
+
+    #[test]
+    fn is_our_log_matches_active_and_rotated_dictflow_logs() {
+        assert!(is_our_log("dictflow.log"));
+        assert!(is_our_log("dictflow_2027-01-01_22-28-09.log"));
+        assert!(is_our_log("dictflow.1.log"));
+        assert!(is_our_log("dictflow_1.log"));
+    }
+
+    #[test]
+    fn is_our_log_rejects_unrelated_files() {
+        assert!(!is_our_log("other.log"));
+        assert!(!is_our_log("mydictflow.log"));
+        assert!(!is_our_log("dictflow2.log"));
+        assert!(!is_our_log("dictflow-extra.log"));
+        assert!(!is_our_log("dictflow.txt"));
+        assert!(!is_our_log("dictflow_notes.txt"));
+        assert!(!is_our_log("dictflow"));
+        assert!(!is_our_log("dictflow.log.bak"));
+        assert!(!is_our_log("dictflow_2027-01-01_22-28-09.log.bak"));
+        assert!(!is_our_log(""));
+    }
 }
