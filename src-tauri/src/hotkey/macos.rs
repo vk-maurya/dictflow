@@ -65,7 +65,7 @@ pub fn set_fn_mode(key: &str) {
 }
 
 pub fn restore_globe_action() {
-    restore_globe();
+    restore_globe_on_exit();
 }
 
 fn mode_value(key: &str) -> u8 {
@@ -91,7 +91,7 @@ static HID_FAILED: AtomicBool = AtomicBool::new(false);
 static GLOBE_REMAP_ON: AtomicBool = AtomicBool::new(false);
 static GLOBE_REMAP_SAVED: Mutex<Option<Vec<HidMap>>> = Mutex::new(None);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HidMap {
     src: u64,
     dst: u64,
@@ -247,16 +247,229 @@ fn fn_owns_globe(key: &str) -> bool {
 }
 
 /// Previous `AppleFnUsageType` in each domain. `None` means the key was absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct GlobeSaved {
     global: Option<i32>,
     hitoolbox: Option<i32>,
 }
 
-static GLOBE_SAVED: Mutex<Option<GlobeSaved>> = Mutex::new(None);
+/// On-disk backup of everything DictFlow changed on the user's keyboard
+/// (SEC-11). Written *before* any preference or HID mapping is touched so a
+/// crash, force-quit, or power cut can be recovered on the next launch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct GlobeBackup {
+    /// Bumped if the backup format ever changes.
+    version: u32,
+    fn_usage: GlobeSaved,
+    /// `hidutil` `UserKeyMapping` entries that existed before DictFlow added
+    /// its Globe -> F19 entry (excluding DictFlow's own entry).
+    hid_maps: Vec<GlobeHidMap>,
+}
+
+/// Serde-friendly HID mapping pair (HID usage pages are 64-bit values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct GlobeHidMap {
+    src: u64,
+    dst: u64,
+}
+
+const GLOBE_BACKUP_VERSION: u32 = 1;
+const GLOBE_BACKUP_FILE: &str = "globe-backup.json";
 
 const FN_USAGE_DO_NOTHING: i32 = 0;
 const CF_NUMBER_SINT32: isize = 3;
 const CF_STRING_UTF8: u32 = 0x0800_0100;
+
+/// Snapshot of what is currently applied, for the idempotent exit restore.
+/// `None` after the backup file has been removed.
+static GLOBE_SAVED: Mutex<Option<GlobeSaved>> = Mutex::new(None);
+/// Data dir where `globe-backup.json` lives. Set once during startup.
+static GLOBE_DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+/// Guards the exit/panic restore against running twice or racing a claim.
+static GLOBE_EXIT_DONE: AtomicBool = AtomicBool::new(false);
+
+fn globe_backup_path() -> Option<std::path::PathBuf> {
+    GLOBE_DATA_DIR
+        .get()
+        .map(|dir| dir.join(GLOBE_BACKUP_FILE))
+}
+
+/// Reads the persisted backup, if one exists. A corrupt file is treated as
+/// absent (never as "nothing to restore"); it is reported so it can be
+/// inspected.
+fn read_globe_backup() -> Option<GlobeBackup> {
+    let path = globe_backup_path()?;
+    let Ok(bytes) = std::fs::read(&path) else {
+        return None;
+    };
+    match serde_json::from_slice::<GlobeBackup>(&bytes) {
+        Ok(backup) if backup.version == GLOBE_BACKUP_VERSION => Some(backup),
+        Ok(_) => {
+            log::warn!("globe-backup.json has an unknown version; ignoring it");
+            None
+        }
+        Err(err) => {
+            log::warn!("globe-backup.json could not be read ({err}); ignoring it");
+            None
+        }
+    }
+}
+
+fn write_globe_backup(backup: &GlobeBackup) -> bool {
+    let Some(path) = globe_backup_path() else {
+        log::warn!("globe backup dir unknown; not persisting keyboard backup");
+        return false;
+    };
+    let tmp = path.with_extension("json.tmp");
+    let write = || -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(backup).map_err(std::io::Error::other)?;
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &path)
+    };
+    match write() {
+        Ok(()) => true,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            log::warn!("could not write globe-backup.json: {err}");
+            false
+        }
+    }
+}
+
+fn remove_globe_backup() {
+    if let Some(path) = globe_backup_path() {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    }
+}
+
+fn globe_backup(backup: &GlobeSaved, hid_maps: Vec<HidMap>) -> GlobeBackup {
+    GlobeBackup {
+        version: GLOBE_BACKUP_VERSION,
+        fn_usage: *backup,
+        hid_maps: hid_maps
+            .into_iter()
+            .map(|m| GlobeHidMap {
+                src: m.src,
+                dst: m.dst,
+            })
+            .collect(),
+    }
+}
+
+fn hid_maps_from_backup(backup: &GlobeBackup) -> Vec<HidMap> {
+    backup
+        .hid_maps
+        .iter()
+        .map(|m| HidMap {
+            src: m.src,
+            dst: m.dst,
+        })
+        .collect()
+}
+
+/// Reads the current `AppleFnUsageType` from a live system. Split out so the
+/// merge logic in [`merge_globe_backup`] can be unit-tested on any platform.
+fn current_fn_usage() -> GlobeSaved {
+    GlobeSaved {
+        global: read_fn_usage(None),
+        hitoolbox: read_fn_usage(Some(GLOBE_APP_DOMAIN)),
+    }
+}
+
+/// Per-domain recovery rule (SEC-11): if the live value is still the
+/// "Do Nothing" DictFlow writes and the backup had something else, the backup
+/// value is the user's original. If the live value equals the backup, nothing
+/// changed. Anything else means the user picked a new value after the crash,
+/// and their newest choice wins.
+fn merge_domain(original: Option<i32>, live: Option<i32>) -> Option<i32> {
+    if live == original || live != Some(FN_USAGE_DO_NOTHING) {
+        live
+    } else {
+        original
+    }
+}
+
+/// `true` when this domain still holds a value DictFlow wrote and the backup
+/// says the user had something different (so it must be put back).
+fn domain_needs_restore(original: Option<i32>, live: Option<i32>) -> bool {
+    live != original && live == Some(FN_USAGE_DO_NOTHING)
+}
+
+/// Combines a leftover on-disk backup with what is currently live on the
+/// machine. Returns the values that should be treated as the user's baseline.
+fn merge_globe_backup(backup: Option<GlobeBackup>, live: GlobeSaved) -> GlobeSaved {
+    let Some(backup) = backup else {
+        return live;
+    };
+    GlobeSaved {
+        global: merge_domain(backup.fn_usage.global, live.global),
+        hitoolbox: merge_domain(backup.fn_usage.hitoolbox, live.hitoolbox),
+    }
+}
+
+/// Restores only the domains a leftover backup says DictFlow changed, and
+/// puts the HID mapping list back if our Globe entry is still installed.
+/// Returns `true` when every needed write succeeded (or none was needed), so
+/// the caller may drop the backup file.
+fn restore_from_backup(backup: &GlobeBackup, live: GlobeSaved) -> bool {
+    let original = backup.fn_usage;
+    let restore_global = domain_needs_restore(original.global, live.global);
+    let restore_toolbox = domain_needs_restore(original.hitoolbox, live.hitoolbox);
+    let mut ok = true;
+    let mut changed = false;
+    if restore_global {
+        if write_fn_usage(None, original.global) {
+            changed = true;
+        } else {
+            ok = false;
+        }
+    }
+    if restore_toolbox {
+        if write_fn_usage(Some(GLOBE_APP_DOMAIN), original.hitoolbox) {
+            changed = true;
+        } else {
+            ok = false;
+        }
+    }
+    if changed {
+        notify_fn_usage_changed();
+        reload_keyboard_settings();
+        log::info!("recovered original globe key action from backup");
+    }
+    // The HID remap is volatile (reset by reboot) but may still be present
+    // after a crash; put the saved list back if our Globe entry is installed.
+    let saved_hid = hid_maps_from_backup(backup);
+    if read_hid_mappings().iter().any(|m| m.src == GLOBE_HID_USAGE) {
+        if write_hid_mappings(&saved_hid) {
+            let _ = std::process::Command::new("killall")
+                .arg("TextInputMenuAgent")
+                .status();
+            GLOBE_REMAP_ON.store(false, Ordering::SeqCst);
+            log::info!("restored Globe key mapping from backup");
+        } else {
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// Restores a leftover backup before any new claim. Returns the original
+/// values if a backup was found, and removes the backup once its restore
+/// succeeded (or nothing needed restoring).
+fn recover_leftover_globe_backup() -> Option<GlobeSaved> {
+    let backup = read_globe_backup()?;
+    let live = current_fn_usage();
+    let original = merge_globe_backup(Some(backup.clone()), live);
+    let ok = restore_from_backup(&backup, live);
+    if ok {
+        remove_globe_backup();
+    }
+    Some(original)
+}
 
 fn sync_globe_action(key: &str) {
     if fn_owns_globe(key) {
@@ -267,15 +480,27 @@ fn sync_globe_action(key: &str) {
 }
 
 fn claim_globe() {
+    // Recover (or reuse) a backup from a previous run that never reached its
+    // exit restore. This must happen before we take the snapshot so we never
+    // record our own "Do Nothing" as the user's original.
+    let recovered = recover_leftover_globe_backup();
     let mut saved = GLOBE_SAVED.lock().unwrap_or_else(|e| e.into_inner());
     if saved.is_some() {
         return;
     }
-    *saved = Some(GlobeSaved {
-        global: read_fn_usage(None),
-        hitoolbox: read_fn_usage(Some(GLOBE_APP_DOMAIN)),
-    });
+    let original = recovered.unwrap_or_else(current_fn_usage);
+    *saved = Some(original);
     drop(saved);
+    // Persist the original + current HID mapping list BEFORE modifying either,
+    // so a crash between here and exit can be rolled back on next start.
+    let current_hid = read_hid_mappings()
+        .into_iter()
+        .filter(|map| map.src != GLOBE_HID_USAGE)
+        .collect();
+    let persisted = write_globe_backup(&globe_backup(&original, current_hid));
+    if !persisted {
+        log::warn!("continuing without a persisted globe backup; restore depends on clean exit");
+    }
     let global_ok = write_fn_usage(None, Some(FN_USAGE_DO_NOTHING));
     let toolbox_ok = write_fn_usage(Some(GLOBE_APP_DOMAIN), Some(FN_USAGE_DO_NOTHING));
     if global_ok || toolbox_ok {
@@ -291,16 +516,176 @@ fn restore_globe() {
         let mut saved = GLOBE_SAVED.lock().unwrap_or_else(|e| e.into_inner());
         saved.take()
     };
+    // Prefer the in-memory snapshot; fall back to the persisted backup if the
+    // process never set the static (e.g. restore called from a panic hook).
+    let previous = previous.or_else(|| read_globe_backup().map(|b| b.fn_usage));
     remove_globe_remap();
     let Some(previous) = previous else {
+        remove_globe_backup();
         return;
     };
-    let global_ok = write_fn_usage(None, previous.global);
-    let toolbox_ok = write_fn_usage(Some(GLOBE_APP_DOMAIN), previous.hitoolbox);
-    if global_ok || toolbox_ok {
+    // Put back only the domains that still hold our "Do Nothing"; a value the
+    // user chose in the meantime is left alone. A None original means the key
+    // was absent before DictFlow, so restore removes it.
+    let live = current_fn_usage();
+    let mut ok = true;
+    let mut changed = false;
+    if domain_needs_restore(previous.global, live.global) {
+        if write_fn_usage(None, previous.global) {
+            changed = true;
+        } else {
+            ok = false;
+        }
+    }
+    if domain_needs_restore(previous.hitoolbox, live.hitoolbox) {
+        if write_fn_usage(Some(GLOBE_APP_DOMAIN), previous.hitoolbox) {
+            changed = true;
+        } else {
+            ok = false;
+        }
+    }
+    if changed {
         notify_fn_usage_changed();
         reload_keyboard_settings();
         log::info!("restored globe key action");
+    }
+    // Only drop the backup once every needed write succeeded; otherwise the
+    // next launch can retry from the persisted file.
+    if ok {
+        remove_globe_backup();
+    }
+}
+
+/// Best-effort restore for process exit: safe to call from the normal exit
+/// path and from a panic hook. Runs at most once.
+pub fn restore_globe_on_exit() {
+    // Do not latch the once-flag when there is nothing to restore yet: the
+    // panic hook is installed at startup, long before the key is claimed.
+    let has_state = GLOBE_SAVED
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+        || read_globe_backup().is_some();
+    if !has_state {
+        return;
+    }
+    if GLOBE_EXIT_DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    restore_globe();
+}
+
+/// Restores the Globe/HID state if a previous run crashed, without claiming
+/// the key. Called once during startup before the hotkey thread starts.
+pub fn recover_globe_on_startup() {
+    let _ = recover_leftover_globe_backup();
+}
+
+/// Installs a panic hook that tries to put the user's Globe settings and HID
+/// mapping back before the process dies. Chains to the previous hook.
+pub fn install_globe_panic_hook() {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_globe_on_exit();
+        previous(info);
+    }));
+}
+
+/// Records where `globe-backup.json` lives. Must be called during startup
+/// before the hotkey thread or panic hook runs.
+pub fn set_globe_data_dir(data_dir: &std::path::Path) {
+    let _ = GLOBE_DATA_DIR.set(data_dir.to_path_buf());
+}
+
+/// Test-only view of the persisted backup helpers (pure logic, no CF calls).
+#[cfg(test)]
+mod globe_backup_tests {
+    use super::*;
+
+    fn saved(global: Option<i32>, hitoolbox: Option<i32>) -> GlobeSaved {
+        GlobeSaved { global, hitoolbox }
+    }
+
+    fn backup(fn_usage: GlobeSaved, hid_maps: Vec<GlobeHidMap>) -> GlobeBackup {
+        GlobeBackup {
+            version: GLOBE_BACKUP_VERSION,
+            fn_usage,
+            hid_maps,
+        }
+    }
+
+    #[test]
+    fn round_trips_backup_through_json() {
+        let b = backup(
+            saved(Some(2), Some(1)),
+            vec![GlobeHidMap {
+                src: 0x7000_0000_04,
+                dst: 0x7000_0000_04,
+            }],
+        );
+        let bytes = serde_json::to_vec(&b).unwrap();
+        let back: GlobeBackup = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back, b);
+        assert_eq!(hid_maps_from_backup(&back), vec![HidMap { src: 0x7000_0000_04, dst: 0x7000_0000_04 }]);
+    }
+
+    #[test]
+    fn merge_keeps_backup_when_live_is_our_do_nothing() {
+        let original = saved(Some(2), Some(1));
+        // Crash left "Do Nothing" in both domains.
+        assert_eq!(
+            merge_globe_backup(Some(backup(original, vec![])), saved(Some(0), Some(0))),
+            original
+        );
+        // Only one domain was written before the crash: the other keeps live.
+        assert_eq!(
+            merge_globe_backup(Some(backup(original, vec![])), saved(None, Some(0))),
+            saved(None, Some(1))
+        );
+        // An originally-absent key restores to absent (key removed).
+        let absent = saved(None, Some(1));
+        assert_eq!(
+            merge_globe_backup(Some(backup(absent, vec![])), saved(Some(0), Some(0))),
+            absent
+        );
+    }
+
+    #[test]
+    fn merge_keeps_live_value_when_user_changed_it() {
+        let original = saved(Some(2), Some(1));
+        // User picked a different Globe action after the crash: their choice wins.
+        let live = saved(Some(3), Some(3));
+        assert_eq!(
+            merge_globe_backup(Some(backup(original, vec![])), live),
+            live
+        );
+        // Per-domain: user changed only the toolbox domain.
+        assert_eq!(
+            merge_globe_backup(Some(backup(original, vec![])), saved(Some(0), Some(3))),
+            saved(Some(2), Some(3))
+        );
+    }
+
+    #[test]
+    fn restore_needed_only_for_domains_holding_our_do_nothing() {
+        let original = saved(Some(2), None);
+        assert!(domain_needs_restore(original.global, Some(0)));
+        assert!(domain_needs_restore(original.hitoolbox, Some(0)));
+        assert!(!domain_needs_restore(original.global, Some(2)));
+        assert!(!domain_needs_restore(original.global, Some(1)));
+        assert!(!domain_needs_restore(original.global, None));
+        // If the user's original really was Do Nothing, there is nothing to undo.
+        assert!(!domain_needs_restore(Some(0), Some(0)));
+    }
+
+    #[test]
+    fn merge_without_backup_is_identity() {
+        let live = saved(Some(2), None);
+        assert_eq!(merge_globe_backup(None, live), live);
     }
 }
 
@@ -477,10 +862,16 @@ fn install_globe_remap() {
     if saved.is_some() {
         return;
     }
-    let previous: Vec<HidMap> = read_hid_mappings()
-        .into_iter()
-        .filter(|map| map.src != GLOBE_HID_USAGE)
-        .collect();
+    // Prefer the persisted list written by `claim_globe` before any mutation;
+    // fall back to reading the live mapping when no backup is available.
+    let previous: Vec<HidMap> = read_globe_backup()
+        .map(|b| hid_maps_from_backup(&b))
+        .unwrap_or_else(|| {
+            read_hid_mappings()
+                .into_iter()
+                .filter(|map| map.src != GLOBE_HID_USAGE)
+                .collect()
+        });
     *saved = Some(previous.clone());
     drop(saved);
     let mut next = previous;
@@ -504,10 +895,11 @@ fn install_globe_remap() {
 }
 
 fn remove_globe_remap() {
-    let previous = {
+    let in_memory = {
         let mut saved = GLOBE_REMAP_SAVED.lock().unwrap_or_else(|e| e.into_inner());
         saved.take()
     };
+    let previous = in_memory.or_else(|| read_globe_backup().map(|b| hid_maps_from_backup(&b)));
     let Some(previous) = previous else {
         return;
     };

@@ -2102,16 +2102,6 @@ mod tests {
         assert_eq!(polish::safe_temperature(f32::INFINITY), 0.2);
     }
 
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn integrity_marker_matches_only_the_pinned_size_and_hash() {
         let dir = temp_test_dir("marker");
