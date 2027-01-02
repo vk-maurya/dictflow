@@ -1,7 +1,9 @@
 //! First-run wizard steps. Skip is allowed at every step (UI sets `onboarded`).
 //!
-//! macOS adds a `Permissions` step between Welcome and TalkKey for
-//! Microphone + Accessibility (SpeakType-style). Fn uses a session event tap.
+//! macOS adds a `Permissions` step between TalkKey and MicTest for
+//! Microphone + Accessibility (SpeakType-style). TalkKey runs first so the
+//! Permissions step knows whether the chosen key is Fn / Fn + Ctrl (the only
+//! keys that need Input Monitoring). Fn uses a session event tap.
 
 use serde::{Deserialize, Serialize};
 
@@ -9,9 +11,9 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum OnboardStep {
     Welcome,
+    TalkKey,
     /// macOS only: Microphone + Accessibility grants.
     Permissions,
-    TalkKey,
     MicTest,
     Download,
     Done,
@@ -44,14 +46,14 @@ impl OnboardStep {
 
 pub fn next(step: OnboardStep) -> OnboardStep {
     match step {
-        OnboardStep::Welcome => {
+        OnboardStep::Welcome => OnboardStep::TalkKey,
+        OnboardStep::TalkKey => {
             #[cfg(target_os = "macos")]
             return OnboardStep::Permissions;
             #[cfg(not(target_os = "macos"))]
-            return OnboardStep::TalkKey;
+            return OnboardStep::MicTest;
         }
-        OnboardStep::Permissions => OnboardStep::TalkKey,
-        OnboardStep::TalkKey => OnboardStep::MicTest,
+        OnboardStep::Permissions => OnboardStep::MicTest,
         OnboardStep::MicTest => OnboardStep::Download,
         OnboardStep::Download | OnboardStep::Done => OnboardStep::Done,
     }
@@ -60,14 +62,14 @@ pub fn next(step: OnboardStep) -> OnboardStep {
 pub fn prev(step: OnboardStep) -> OnboardStep {
     match step {
         OnboardStep::Welcome => OnboardStep::Welcome,
-        OnboardStep::Permissions => OnboardStep::Welcome,
-        OnboardStep::TalkKey => {
+        OnboardStep::TalkKey => OnboardStep::Welcome,
+        OnboardStep::Permissions => OnboardStep::TalkKey,
+        OnboardStep::MicTest => {
             #[cfg(target_os = "macos")]
             return OnboardStep::Permissions;
             #[cfg(not(target_os = "macos"))]
-            return OnboardStep::Welcome;
+            return OnboardStep::TalkKey;
         }
-        OnboardStep::MicTest => OnboardStep::TalkKey,
         OnboardStep::Download => OnboardStep::MicTest,
         OnboardStep::Done => OnboardStep::Download,
     }
@@ -108,5 +110,24 @@ mod tests {
     #[test]
     fn welcome_loops_to_welcome() {
         assert_eq!(prev(OnboardStep::Welcome), OnboardStep::Welcome);
+    }
+
+    #[test]
+    fn talk_key_step_precedes_permissions() {
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(next(OnboardStep::Welcome), OnboardStep::TalkKey);
+            assert_eq!(next(OnboardStep::TalkKey), OnboardStep::Permissions);
+            assert_eq!(next(OnboardStep::Permissions), OnboardStep::MicTest);
+            assert_eq!(prev(OnboardStep::Permissions), OnboardStep::TalkKey);
+            assert_eq!(prev(OnboardStep::MicTest), OnboardStep::Permissions);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(next(OnboardStep::Welcome), OnboardStep::TalkKey);
+            assert_eq!(next(OnboardStep::TalkKey), OnboardStep::MicTest);
+            assert_eq!(next(OnboardStep::Permissions), OnboardStep::MicTest);
+            assert_eq!(prev(OnboardStep::MicTest), OnboardStep::TalkKey);
+        }
     }
 }

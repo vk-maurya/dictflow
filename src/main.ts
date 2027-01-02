@@ -152,11 +152,99 @@ function audioHostId(base: string): string {
   return "custom";
 }
 
+/** Host (and port) from a free-form base URL, or null when it has none. */
+function parseHostParts(raw: string): { host: string; hostname: string } | null {
+  const t = (raw || "").trim();
+  if (!t || t.startsWith("/")) return null;
+  for (const candidate of [t, `https://${t}`]) {
+    try {
+      const u = new URL(candidate);
+      if (u.host) return { host: u.host, hostname: u.hostname };
+    } catch {
+      // try the next candidate
+    }
+  }
+  return null;
+}
+
+/** Loopback / unspecified addresses stay on this computer. */
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return (
+    h === "localhost" ||
+    h === "::1" ||
+    h === "0.0.0.0" ||
+    /^127(?:\.\d{1,3}){3}$/.test(h)
+  );
+}
+
 function audioHostLabel(base: string): string {
   const id = audioHostId(base);
   if (id === "groq") return "Groq";
   if (id === "openai") return "OpenAI";
-  return "Online";
+  return parseHostParts(base)?.host ?? "a custom API host";
+}
+
+const LLM_DEFAULT_BASES: Record<string, string> = {
+  local: "http://127.0.0.1:11434/v1",
+  anthropic: "https://api.anthropic.com",
+  openai_compat: "https://api.openai.com/v1",
+  openrouter: OPENROUTER_BASE,
+};
+
+/** Base URL the cleanup backend calls (mirrors polish::canonical_llm_base / default_base). */
+function cleanupBaseUrl(backend: string, base: string): string {
+  const b = (base || "").trim();
+  if (backend === "openrouter" || b.toLowerCase().includes("openrouter.ai")) return OPENROUTER_BASE;
+  return b.replace(/\/+$/, "") || LLM_DEFAULT_BASES[backend] || "";
+}
+
+/** Remote host that text cleanup can send text to, or null when cleanup stays local/off. */
+function remoteCleanupHost(): string | null {
+  const be = (settings?.llm_backend ?? "").trim();
+  // "off" and "s1_mini" never leave the computer; S1-mini listens on loopback only.
+  if (be === "" || be === "off" || be === "s1_mini") return null;
+  const parts = parseHostParts(cleanupBaseUrl(be, settings?.llm_api_base ?? ""));
+  if (!parts) return "a custom API host";
+  // The polish transport only runs over HTTP(S); anything else is not a reachable host.
+  return isLoopbackHost(parts.hostname) ? null : parts.host;
+}
+
+/** True when the refine-selection shortcut can POST selected text to a remote cleanup provider. */
+function remoteRefineArmed(): boolean {
+  const key = (settings?.refine_selection_key ?? "Alt+1").trim();
+  return key !== "" && key.toLowerCase() !== "off";
+}
+
+/**
+ * Disclosure for remote text cleanup, or "" when nothing is sent out.
+ * `includeRefine` adds the refine-selection shortcut (a global surface); dictation views pass false.
+ */
+function cleanupPrivacyNote(includeRefine: boolean): string {
+  const host = remoteCleanupHost();
+  if (!host) return "";
+  const dictation = settings
+    ? Boolean(settings.llm_enabled) || settings.cleanup === "medium" || settings.cleanup === "high"
+    : false;
+  const refine = includeRefine && remoteRefineArmed();
+  if (dictation && refine) {
+    return `Transcripts and refined selections are sent to ${esc(host)} for text cleanup.`;
+  }
+  if (dictation) return `Transcripts are sent to ${esc(host)} for text cleanup.`;
+  if (refine) return `Selected text is sent to ${esc(host)} for text cleanup when you use Refine selection.`;
+  return "";
+}
+
+function joinSentences(...parts: string[]): string {
+  return parts.filter((p) => p.trim().length > 0).join(" ");
+}
+
+/** Speech-side privacy statement; never claims text stays on the computer. */
+function speechPrivacyNote(): string {
+  const speech = activeSpeech();
+  return speech.online
+    ? `Audio is sent to ${esc(speech.engineLabel)} for transcription.`
+    : "Speech runs locally on this computer.";
 }
 
 /** Live speech source: local catalog name, or the online API model name. */
@@ -1044,7 +1132,7 @@ function viewDictate(): string {
          <p class="muted">${
            speech.online
              ? `Set an API model name on AI Models — speech is currently using the online source.`
-             : `Download <b>${esc(speech.name)}</b> from AI Models first — everything runs offline after that.`
+             : `Download <b>${esc(speech.name)}</b> from AI Models first — speech runs locally on this computer after that.`
          }</p>
          <button class="small" id="goto-models">Open AI Models</button></div>`
       : "";
@@ -1060,11 +1148,12 @@ function viewDictate(): string {
     : "";
   return `
     <h1>Dictate</h1>
-    <p class="page-sub">${talkInstruction()} — text lands in whatever app has focus. ${
+    <p class="page-sub">${talkInstruction()} — text lands in whatever app has focus. ${joinSentences(
       speech.online
         ? `Speech uses <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}.`
-        : "Everything stays on this computer."
-    }</p>
+        : "Speech runs locally on this computer.",
+      cleanupPrivacyNote(false)
+    )}</p>
     ${warn}${whisperWarn}
     <div class="card">
       <div class="mic-wrap">
@@ -1563,6 +1652,7 @@ function viewHome(): string {
                : "No model yet — download one in AI Models to start."
        }</div>`;
   const tap = talkMode() === "hold" ? "Hold" : talkMode() === "double_tap" ? "Double-tap" : "Press";
+  const cleanupNote = cleanupPrivacyNote(false);
   return `
     <div class="home">
       <div class="home-feed">
@@ -1571,12 +1661,15 @@ function viewHome(): string {
           <h2>${ready ? `Dictate anywhere on ${isMac ? "macOS" : "Windows"}` : "Set up DictFlow in a minute"}</h2>
           <p>${
             ready
-              ? speech.online
-                ? `${esc(talkPrompt(true))} Audio is transcribed by <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}.`
-                : `${esc(talkPrompt(true))} Text lands in the focused app. Everything stays on this computer.`
+              ? joinSentences(
+                  speech.online
+                    ? `${esc(talkPrompt(true))} Audio is transcribed by <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}.`
+                    : `${esc(talkPrompt(true))} Text lands in the focused app. Speech runs locally on this computer.`,
+                  cleanupNote
+                )
               : speech.online
                 ? "Set an API model name on AI Models to start."
-                : "Download a speech model first. After that, dictation is fully offline."
+                : "Download a speech model first. After that, speech runs locally on this computer."
           }</p>
           <div><button class="light" id="${ready ? "hero-dictate" : "goto-models"}">${ready ? "Start now" : "Open AI Models"}</button></div>
         </div>
@@ -1590,12 +1683,15 @@ function viewHome(): string {
           <h4>${ready ? esc(speech.name) : "No model yet"}</h4>
           <p>${
             ready
-              ? speech.online
-                ? `${tap} the talk key in any app. Speech uses ${esc(speech.engineLabel)} (${esc(speech.name)}).`
-                : `${tap} the talk key in any app. Text never leaves this computer.`
+              ? joinSentences(
+                  speech.online
+                    ? `${tap} the talk key in any app. Speech uses ${esc(speech.engineLabel)} (${esc(speech.name)}).`
+                    : `${tap} the talk key in any app. Speech runs locally on this computer.`,
+                  cleanupNote
+                )
               : speech.online
                 ? "Set an API model name on AI Models to start."
-                : "Download a model from AI Models to start dictating offline."
+                : "Download a model from AI Models to start dictating locally."
           }</p>
           <button class="accent small" id="goto-history">View history</button>
         </div>
@@ -1679,11 +1775,11 @@ function viewSettings(): string {
   const refineOpts = optionTags(refineKeyOptions(settings!.refine_selection_key), settings!.refine_selection_key);
   return `
     <h1>Settings</h1>
-    <p class="page-sub">${
-      speech.online
-        ? `Audio is sent to ${esc(speech.engineLabel)} for transcription. No accounts, no telemetry.`
-        : "Everything stays on this computer. No accounts, no telemetry."
-    }</p>
+    <p class="page-sub">${joinSentences(
+      speechPrivacyNote(),
+      cleanupPrivacyNote(true),
+      "No accounts, no telemetry."
+    )}</p>
     <div class="card"><h3>Transcription</h3>
       <div class="set-row"><div><b>Model</b><div class="desc">${
         speech.online
@@ -1703,7 +1799,7 @@ function viewSettings(): string {
     <div class="card"><h3>Talk key</h3>
       <div class="set-row"><div><b>Key</b><div class="desc">${isMac ? `<b>Fn / Globe</b> is the macOS default. While DictFlow is open it takes that key: dictation starts and the emoji panel stays closed. Quitting DictFlow puts the previous Globe action back. Allow Input Monitoring if macOS asks. Other single-key options never interfere with typing.` : `Right Ctrl is the safest default. Left Ctrl works but Ctrl+C/S/V briefly opens then discards the mic.`}</div></div>
         <select id="set-hotkey">${hotkeyOpts}</select></div>
-      <div class="set-row"><div><b>Mode</b><div class="desc">${isMac ? `<b>Hold</b>: hold to record, release to stop. <b>Tap toggle</b>: tap once to start, tap again to stop. <b>Double-tap</b> (Fn only): double-tap to start continuous dictation, tap once to stop — exactly like Apple dictation.` : `Hold: press-and-hold to record, release to transcribe. Toggle: press to start, press again to stop.`}</div></div>
+      <div class="set-row"><div><b>Mode</b><div class="desc">${isMac ? `<b>Hold</b>: hold to record, release to stop. <b>Tap toggle</b>: tap once to start, tap again to stop. <b>Double-tap</b>: double-tap to start continuous dictation, tap once to stop — exactly like Apple dictation.` : `Hold: press-and-hold to record, release to transcribe. Toggle: press to start, press again to stop.`}</div></div>
         <select id="set-mode">${modeOpts}</select></div>
     </div>
     <div class="card"><h3>Microphone</h3>
@@ -1733,11 +1829,12 @@ function viewSettings(): string {
       }</div></div></div>
     </div>
     <div class="card"><h3>About</h3>
-      <div class="set-row"><div><b>Version</b><div class="desc">DictFlow ${esc(status?.version ?? "")} — MIT open source.${
+      <div class="set-row"><div><b>Version</b><div class="desc">DictFlow ${esc(status?.version ?? "")} — MIT open source. ${joinSentences(
         speech.online
-          ? ` Audio is sent to ${esc(speech.engineLabel)} (<b>${esc(speech.name)}</b>) for transcription.`
-          : " Speech runs locally on this computer."
-      }</div></div>
+          ? `Audio is sent to ${esc(speech.engineLabel)} (<b>${esc(speech.name)}</b>) for transcription.`
+          : "Speech runs locally on this computer.",
+        cleanupPrivacyNote(true)
+      )}</div></div>
         <button class="small ghost" id="check-updates">Check for updates</button></div>
       <div class="set-row"><div><b>Launch at Login</b><div class="desc">Launch minimized to the tray at login.</div></div>
         <input type="checkbox" id="set-autostart"></div>
@@ -1769,10 +1866,10 @@ function viewOnboard(): string {
   let body = "";
   if (onboardStep === "welcome") {
     body = `<h1>Welcome to DictFlow</h1>
-      <p class="page-sub">Hold a key, speak, and polished text lands in whichever app has focus. After you download a speech model, nothing leaves this computer.</p>
+      <p class="page-sub">Hold a key, speak, and polished text lands in whichever app has focus. After you download a speech model, speech runs locally on this computer.</p>
       <div class="card"><p>${
         isMac
-          ? "A few quick steps: enable macOS permissions, pick a talk key, test the mic, download the recommended model. You can skip any of them."
+          ? "A few quick steps: pick a talk key, enable macOS permissions, test the mic, download the recommended model. You can skip any of them."
           : "Three quick steps: pick a talk key, test the mic, download the recommended model. You can skip any of them."
       }</p></div>`;
   } else if (onboardStep === "talkkey") {
@@ -1790,7 +1887,9 @@ function viewOnboard(): string {
     const fnKey = usesFnKey();
     body = `<h1>Permissions</h1>
       <p class="page-sub">Microphone to hear you. Accessibility for the talk key and Cmd+V paste.${
-        fnKey ? " Input Monitoring lets Fn / Globe start dictation without opening the emoji panel." : ""
+        fnKey
+          ? " Input Monitoring lets Fn / Globe start dictation without opening the emoji panel."
+          : ` ${esc(talkKeyBase())} is the talk key, so Input Monitoring is not needed.`
       } Click Enable, allow the prompt, and toggle <b>DictFlow</b> in the list (not Terminal).</p>
       <div class="card">
         ${permRow("microphone", "Microphone", "Required to capture your voice.", !!perms?.microphone)}
@@ -1818,7 +1917,7 @@ function viewOnboard(): string {
          <div class="dl-file">${esc(recDl.file)}${recDl.pct != null ? ` — ${recDl.pct}%` : ""}</div>`
       : "";
     body = `<h1>Speech model</h1>
-      <p class="page-sub">Parakeet v3 is the recommended all-rounder (~670 MB, 25 languages). After this, dictation is fully offline.</p>
+      <p class="page-sub">Parakeet v3 is the recommended all-rounder (~670 MB, 25 languages). After this, speech runs locally on this computer.</p>
       <div class="card">
         <div class="model-name">${esc(rec?.name ?? recId)}</div>
         <p class="muted">${esc(rec?.essence ?? "Best all-rounder")} • ${esc(rec?.size_label ?? "~670 MB")}</p>

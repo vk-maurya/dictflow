@@ -39,7 +39,7 @@ Settings, models, and history live in
 5. Hold the talk key, speak, release. Text is pasted into the focused app.
 
 Default talk key is **Right Ctrl** on Windows and **Fn** on macOS. Change it in
-**Settings**. Hold-to-talk, toggle, or (macOS Fn) double-tap.
+**Settings**. Hold-to-talk, toggle, or double-tap.
 
 Confirm the mic in **Setup** if a take is silent.
 
@@ -52,7 +52,7 @@ Confirm the mic in **Setup** if a take is silent.
 - **Optional online** — OpenAI-compatible speech (for example Groq) and an
   optional text cleanup model. API keys stay in Windows Credential Manager
   (or DictFlow's private data folder on macOS).
-- **Talk key** — hold or toggle (double-tap on macOS with Fn); cancel with Esc
+- **Talk key** — hold, toggle, or double-tap (macOS); cancel with Esc
   or another key while held.
 - **Cleanup** — dictionary snippets, spoken punctuation, filler-word cleanup,
   smart trailing punctuation. With the cleanup model on, S1-mini runs fully
