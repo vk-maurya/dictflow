@@ -675,7 +675,9 @@ pub(crate) fn postprocess(
         text::apply_dictionary(normalized.as_deref().unwrap_or(&pre), &mut dictionary);
     if dict_hits > 0 {
         text::sort_dictionary(&mut dictionary);
-        let _ = text::save_dictionary(&input.data_dir, &dictionary);
+        if let Err(e) = text::save_dictionary(&input.data_dir, &dictionary) {
+            log::warn!("dictionary usage not saved: {e:#}");
+        }
     }
     // S1 already handles fillers and punctuation. Rules remain the fallback,
     // including the conversational repair cues from clean.rs ("actually",

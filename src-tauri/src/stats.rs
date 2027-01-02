@@ -2,8 +2,8 @@
 //!
 //! Lifetime counters + one bucket per local calendar day. Small enough that
 //! JSON is the right store (see docs/WISPR_FLOW_GAP_ANALYSIS.md). Writes go
-//! through a temp file then rename so a crash mid-save cannot truncate the
-//! ledger.
+//! through [`crate::persist::write_atomic`] (temp + sync + rename, `.bak` of
+//! the previous file) so a crash mid-save cannot truncate the ledger.
 
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -47,18 +47,18 @@ impl UsageStats {
 
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("stats.json");
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Self::default();
-        };
-        serde_json::from_slice(&bytes).unwrap_or_default()
+        let (stats, notice) =
+            crate::persist::load_with_backup(&path, |b| serde_json::from_slice(b).ok());
+        if let Some(notice) = notice {
+            log::warn!("stats: {notice}");
+        }
+        stats.unwrap_or_default()
     }
 
-    pub fn save(&self, data_dir: &Path) {
-        let _ = std::fs::create_dir_all(data_dir);
+    pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
         let path = data_dir.join("stats.json");
-        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-            let _ = write_atomic(&path, &bytes);
-        }
+        let bytes = serde_json::to_vec_pretty(self)?;
+        crate::persist::write_atomic(&path, &bytes)
     }
 
     /// Increment lifetime + today's (or the take's) day bucket.
@@ -103,21 +103,6 @@ fn day_key_now() -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
 
-/// Write via `<name>.json.tmp` then atomically replace.
-/// On Windows `rename` cannot overwrite an existing file, so the destination
-/// is removed first. On POSIX (macOS, Linux) `rename` is an atomic swap with
-/// no removal needed — removing first would create a brief window where the
-/// file disappears, which is a correctness bug.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(target_os = "windows")]
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
-    std::fs::rename(&tmp, path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,7 +142,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let mut s = UsageStats::default();
         s.record(1_700_000_000, 5, 2.5, 6, 1);
-        s.save(&dir);
+        s.save(&dir).unwrap();
         let loaded = UsageStats::load(&dir);
         assert_eq!(loaded.lifetime_dictations, 1);
         assert_eq!(loaded.lifetime_words, 5);

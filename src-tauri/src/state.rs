@@ -1,7 +1,7 @@
 //! Process-wide app state: settings, history, live capture handles.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
 use tauri_plugin_global_shortcut::Shortcut;
@@ -9,6 +9,7 @@ use tauri_plugin_global_shortcut::Shortcut;
 use crate::engine::Transcriber;
 use crate::focus;
 use crate::models;
+use crate::persist;
 use crate::s1_runtime::S1Runtime;
 use crate::segment_jobs::SegmentSession;
 use crate::settings::{
@@ -56,6 +57,31 @@ pub(crate) struct AppState {
     /// Last non-DictFlow foreground focus handle (HWND on Windows, PID on macOS).
     /// Overlay clicks must not steal the caret; we restore this before paste.
     pub paste_target: Option<focus::FocusHandle>,
+    /// User-facing notices raised outside a Tauri command's return value
+    /// (startup recovery, hotkey-path failures). The main webview drains them
+    /// with `take_notices` and toasts each one.
+    pub pending_notices: Vec<String>,
+}
+
+/// Delete a history item's audio file, but only when it really lives directly
+/// inside the recordings directory. Guards the history-cap cleanup against a
+/// crafted or stale `audio_path` pointing anywhere else on disk.
+pub(crate) fn remove_recording_file(audio_path: &Option<String>, recordings_dir: &Path) {
+    let Some(p) = audio_path else {
+        return;
+    };
+    let (Ok(file), Ok(dir)) = (
+        std::fs::canonicalize(Path::new(p)),
+        std::fs::canonicalize(recordings_dir),
+    ) else {
+        return;
+    };
+    if file.parent() != Some(dir.as_path()) || !file.is_file() {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(&file) {
+        log::warn!("could not remove recording {}: {e}", file.display());
+    }
 }
 
 impl AppState {
@@ -66,60 +92,71 @@ impl AppState {
         self.data_dir.join("history.json")
     }
 
-    pub(crate) fn load_settings(&mut self) {
-        if let Ok(bytes) = std::fs::read(self.settings_path()) {
-            if let Ok(s) = serde_json::from_slice::<Settings>(&bytes) {
-                if models::find(&s.model_id).is_some() {
-                    self.settings = s;
-                    let mut migrated = false;
-                    let native = normalize_talk_key(&self.settings.hotkey_key);
-                    if native != self.settings.hotkey_key {
-                        self.settings.hotkey_key = native;
-                        migrated = true;
-                    }
-                    if self.settings.llm_backend == "s1_mini"
-                        && self.settings.llm_enabled
-                        && self.settings.language != "en"
-                    {
-                        self.settings.language = "en".to_owned();
-                        migrated = true;
-                    }
-                    // P1 first cut defaulted to top-left. Move that unset pose
-                    // to center-bottom so existing installs match the new default.
-                    if self.settings.overlay_edge == "top" && self.settings.overlay_offset == 0 {
-                        self.settings.overlay_edge = default_overlay_edge();
-                        self.settings.overlay_offset = default_overlay_offset();
-                        migrated = true;
-                    }
-                    if migrated {
-                        self.save_settings();
-                    }
-                    return;
-                }
-            }
-        }
-        self.settings = Settings::default();
+    fn note(&mut self, message: String) {
+        log::warn!("{message}");
+        self.pending_notices.push(message);
     }
 
-    pub(crate) fn save_settings(&self) {
-        let _ = std::fs::create_dir_all(&self.data_dir);
-        if let Ok(bytes) = serde_json::to_vec_pretty(&self.settings) {
-            let _ = std::fs::write(self.settings_path(), bytes);
+    pub(crate) fn load_settings(&mut self) {
+        let path = self.settings_path();
+        let (parsed, notice) = persist::load_with_backup(&path, |bytes| {
+            serde_json::from_slice::<Settings>(bytes).ok()
+        });
+        if let Some(notice) = notice {
+            self.note(notice);
         }
+        let Some(s) = parsed else {
+            self.settings = Settings::default();
+            return;
+        };
+        if models::find(&s.model_id).is_none() {
+            self.settings = Settings::default();
+            return;
+        }
+        self.settings = s;
+        let mut migrated = false;
+        let native = normalize_talk_key(&self.settings.hotkey_key);
+        if native != self.settings.hotkey_key {
+            self.settings.hotkey_key = native;
+            migrated = true;
+        }
+        if self.settings.llm_backend == "s1_mini"
+            && self.settings.llm_enabled
+            && self.settings.language != "en"
+        {
+            self.settings.language = "en".to_owned();
+            migrated = true;
+        }
+        // P1 first cut defaulted to top-left. Move that unset pose
+        // to center-bottom so existing installs match the new default.
+        if self.settings.overlay_edge == "top" && self.settings.overlay_offset == 0 {
+            self.settings.overlay_edge = default_overlay_edge();
+            self.settings.overlay_offset = default_overlay_offset();
+            migrated = true;
+        }
+        if migrated {
+            if let Err(e) = self.save_settings() {
+                self.note(e);
+            }
+        }
+    }
+
+    pub(crate) fn save_settings(&self) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&self.settings)
+            .map_err(|e| format!("Could not save settings: {e}"))?;
+        persist::write_atomic(&self.settings_path(), &bytes)
+            .map_err(|e| format!("Could not save settings: {e}"))
     }
 
     pub(crate) fn load_history(&mut self) {
-        let Ok(bytes) = std::fs::read(self.history_path()) else {
-            return;
-        };
-        // Current format.
-        if let Ok(items) = serde_json::from_slice::<Vec<HistoryItem>>(&bytes) {
-            self.history = items;
-            return;
-        }
-        // Migrate v0.1 plain-text format.
-        if let Ok(texts) = serde_json::from_slice::<Vec<String>>(&bytes) {
-            self.history = texts
+        let path = self.history_path();
+        // Current format, or migrate the v0.1 plain-text format.
+        let (parsed, notice) = persist::load_with_backup(&path, |bytes| {
+            if let Ok(items) = serde_json::from_slice::<Vec<HistoryItem>>(bytes) {
+                return Some((items, false));
+            }
+            let texts = serde_json::from_slice::<Vec<String>>(bytes).ok()?;
+            let items = texts
                 .into_iter()
                 .map(|text| HistoryItem {
                     text,
@@ -133,18 +170,32 @@ impl AppState {
                     cleanup: String::new(),
                 })
                 .collect();
-            self.save_history();
+            Some((items, true))
+        });
+        if let Some(notice) = notice {
+            self.note(notice);
+        }
+        if let Some((items, migrated)) = parsed {
+            self.history = items;
+            if migrated {
+                if let Err(e) = self.save_history() {
+                    self.note(e);
+                }
+            }
         }
     }
 
-    pub(crate) fn save_history(&self) {
-        let _ = std::fs::create_dir_all(&self.data_dir);
-        if let Ok(bytes) = serde_json::to_vec_pretty(&self.history) {
-            let _ = std::fs::write(self.history_path(), bytes);
-        }
+    pub(crate) fn save_history(&self) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&self.history)
+            .map_err(|e| format!("Could not save history: {e}"))?;
+        persist::write_atomic(&self.history_path(), &bytes)
+            .map_err(|e| format!("Could not save history: {e}"))
     }
 
-    pub(crate) fn push_history(&mut self, item: NewHistory) {
+    /// File a new transcript, trim the history to [`HISTORY_LIMIT`], and delete
+    /// the recordings of entries that fell off the end. Returns an error when
+    /// the history or stats could not be written to disk.
+    pub(crate) fn push_history(&mut self, item: NewHistory) -> Result<(), String> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -162,7 +213,7 @@ impl AppState {
             raw_words as u64,
             item.dict_hits as u64,
         );
-        self.stats.save(&self.data_dir);
+        let stats_res = self.stats.save(&self.data_dir);
         self.history.insert(
             0,
             HistoryItem {
@@ -177,10 +228,32 @@ impl AppState {
                 cleanup: item.cleanup,
             },
         );
-        if self.history.len() > HISTORY_LIMIT {
-            self.history.truncate(HISTORY_LIMIT);
+        let dropped = if self.history.len() > HISTORY_LIMIT {
+            self.history.split_off(HISTORY_LIMIT)
+        } else {
+            Vec::new()
+        };
+        let history_res = self.save_history();
+        // Only remove recordings once the trimmed list is safely on disk; if
+        // the save failed the old history.json still references these files.
+        if history_res.is_ok() && !dropped.is_empty() {
+            let recordings = self.data_dir.join("recordings");
+            for item in &dropped {
+                remove_recording_file(&item.audio_path, &recordings);
+            }
         }
-        self.save_history();
+        let mut errors = Vec::new();
+        if let Err(e) = stats_res {
+            errors.push(format!("Could not save usage stats: {e}"));
+        }
+        if let Err(e) = history_res {
+            errors.push(e);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join(" "))
+        }
     }
 
     /// First launch after upgrade: fill the ledger from whatever history is
@@ -203,7 +276,10 @@ impl AppState {
             self.stats
                 .record(h.date_unix, words, h.duration_secs, raw, h.dict_hits as u64);
         }
-        self.stats.save(&self.data_dir);
+        let res = self.stats.save(&self.data_dir);
+        if let Err(e) = res {
+            self.note(format!("Could not save usage stats: {e}"));
+        }
     }
 }
 
@@ -226,6 +302,7 @@ pub(crate) fn test_state() -> AppState {
         transcriber: Transcriber::spawn(std::env::temp_dir()),
         s1_runtime: S1Runtime::new(),
         paste_target: None,
+        pending_notices: Vec::new(),
     }
 }
 
@@ -259,7 +336,8 @@ mod tests {
                 audio_path: None,
                 dict_hits: 0,
                 cleanup: "full".to_owned(),
-            });
+            })
+            .expect("history saves to the temp dir");
         }
         assert_eq!(s.history.len(), HISTORY_LIMIT);
         assert_eq!(
@@ -267,6 +345,86 @@ mod tests {
             format!("item {}", HISTORY_LIMIT + 9)
         );
         assert_eq!(s.stats.lifetime_dictations, (HISTORY_LIMIT + 10) as u64);
+        let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    #[test]
+    fn history_cap_deletes_dropped_recordings_only() {
+        let mut s = test_state();
+        let rec_dir = s.data_dir.join("recordings");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let outside = s.data_dir.join("outside.wav");
+        std::fs::write(&outside, b"keep").unwrap();
+        // The newest entry points outside the recordings dir: trimming must
+        // never touch it because it is not a recording we own.
+        s.push_history(NewHistory {
+            text: "outside".into(),
+            raw_text: "outside".into(),
+            duration_secs: 1.0,
+            model: "test".into(),
+            audio_path: Some(outside.display().to_string()),
+            dict_hits: 0,
+            cleanup: "full".into(),
+        })
+        .unwrap();
+        let mut paths = Vec::new();
+        for i in 0..(HISTORY_LIMIT - 1) {
+            let p = rec_dir.join(format!("rec-{i}.wav"));
+            std::fs::write(&p, b"wav").unwrap();
+            paths.push(p.clone());
+            s.push_history(NewHistory {
+                text: format!("item {i}"),
+                raw_text: format!("raw {i}"),
+                duration_secs: 1.0,
+                model: "test".into(),
+                audio_path: Some(p.display().to_string()),
+                dict_hits: 0,
+                cleanup: "full".into(),
+            })
+            .unwrap();
+        }
+        // History is full (outside + 99 recordings).
+        assert_eq!(s.history.len(), HISTORY_LIMIT);
+        // Pushing one more drops the outside entry: its file is never deleted.
+        let filler = rec_dir.join("rec-99.wav");
+        std::fs::write(&filler, b"wav").unwrap();
+        s.push_history(NewHistory {
+            text: "filler".into(),
+            raw_text: "filler".into(),
+            duration_secs: 1.0,
+            model: "test".into(),
+            audio_path: Some(filler.display().to_string()),
+            dict_hits: 0,
+            cleanup: "full".into(),
+        })
+        .unwrap();
+        assert!(outside.exists(), "files outside recordings/ are never deleted");
+        assert!(paths.iter().all(|p| p.exists()), "no recording dropped yet");
+        // Pushing the newest now drops rec-0, whose recording is deleted.
+        let newest = rec_dir.join("rec-newest.wav");
+        std::fs::write(&newest, b"wav").unwrap();
+        s.push_history(NewHistory {
+            text: "newest".into(),
+            raw_text: "newest".into(),
+            duration_secs: 1.0,
+            model: "test".into(),
+            audio_path: Some(newest.display().to_string()),
+            dict_hits: 0,
+            cleanup: "full".into(),
+        })
+        .unwrap();
+        assert_eq!(s.history.len(), HISTORY_LIMIT);
+        assert!(!paths[0].exists(), "dropped recording is deleted");
+        for p in &paths[1..] {
+            assert!(p.exists(), "kept recordings stay: {}", p.display());
+        }
+        assert!(filler.exists());
+        assert!(newest.exists());
+        // Recordings still referenced by history are all present.
+        for item in &s.history {
+            let p = item.audio_path.as_ref().unwrap();
+            assert!(Path::new(p).exists(), "referenced recording missing: {p}");
+        }
         let _ = std::fs::remove_dir_all(&s.data_dir);
     }
 
@@ -281,17 +439,123 @@ mod tests {
             audio_path: None,
             dict_hits: 1,
             cleanup: "full".into(),
-        });
+        })
+        .unwrap();
         assert_eq!(s.stats.lifetime_dictations, 1);
         assert_eq!(s.stats.lifetime_words, 2);
         s.history.clear();
-        s.save_history();
+        s.save_history().unwrap();
         assert!(s.history.is_empty());
         assert_eq!(s.stats.lifetime_dictations, 1);
         assert_eq!(s.stats.lifetime_words, 2);
         let reloaded = UsageStats::load(&s.data_dir);
         assert_eq!(reloaded.lifetime_dictations, 1);
         let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    #[test]
+    fn load_history_recovers_backup_and_reports_corruption() {
+        let mut s = test_state();
+        for text in ["first", "second"] {
+            s.push_history(NewHistory {
+                text: text.into(),
+                raw_text: text.into(),
+                duration_secs: 1.0,
+                model: "test".into(),
+                audio_path: None,
+                dict_hits: 0,
+                cleanup: "full".into(),
+            })
+            .unwrap();
+        }
+        // history.json = [second, first]; .bak = [first] (previous save).
+        std::fs::write(s.history_path(), b"[{\"text\": \"trunc").unwrap();
+        let mut fresh = test_state();
+        fresh.data_dir = s.data_dir.clone();
+        fresh.load_history();
+        assert_eq!(fresh.history.len(), 1, "restored from .bak");
+        assert_eq!(fresh.history[0].text, "first");
+        assert!(
+            fresh.pending_notices.iter().any(|n| n.contains("history.json")),
+            "corruption must be surfaced: {:?}",
+            fresh.pending_notices
+        );
+        let quarantined: Vec<_> = std::fs::read_dir(&s.data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(quarantined.len(), 1, "damaged file kept aside");
+        let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    #[test]
+    fn load_settings_missing_fields_uses_defaults_not_reset() {
+        let mut s = test_state();
+        std::fs::create_dir_all(&s.data_dir).unwrap();
+        // An old file that predates model_id/language/auto_paste/recording_mode
+        // and carries a customised field: must load, not reset to defaults.
+        std::fs::write(
+            s.settings_path(),
+            br#"{"cleanup": "light", "onboarded": true, "overlay_edge": "left", "overlay_offset": 40}"#,
+        )
+        .unwrap();
+        s.load_settings();
+        assert!(s.settings.onboarded);
+        assert_eq!(s.settings.cleanup, "light");
+        assert_eq!(s.settings.overlay_edge, "left");
+        assert_eq!(s.settings.model_id, models::default_model_id());
+        assert_eq!(s.settings.language, "auto");
+        assert!(s.settings.auto_paste);
+        assert_eq!(s.settings.recording_mode, "hold");
+        assert!(s.pending_notices.is_empty(), "nothing was damaged");
+        let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    #[test]
+    fn load_settings_recovers_backup_and_reports_corruption() {
+        let mut s = test_state();
+        s.settings.cleanup = "light".into();
+        s.settings.language = "de".into();
+        s.save_settings().unwrap();
+        s.settings.cleanup = "off".into();
+        s.save_settings().unwrap(); // .bak now has cleanup=light
+        std::fs::write(s.settings_path(), b"{ not json").unwrap();
+        let mut fresh = test_state();
+        fresh.data_dir = s.data_dir.clone();
+        fresh.load_settings();
+        assert_eq!(fresh.settings.cleanup, "light", "backup restored");
+        assert_eq!(fresh.settings.language, "de");
+        assert!(
+            fresh
+                .pending_notices
+                .iter()
+                .any(|n| n.contains("settings.json")),
+            "corruption must be surfaced: {:?}",
+            fresh.pending_notices
+        );
+        let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    #[test]
+    fn save_settings_surfaces_write_errors() {
+        // A regular file where the data dir should be makes create_dir_all fail.
+        let dir = std::env::temp_dir().join(format!(
+            "dictflow-test-blocked-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&dir, b"not a directory").unwrap();
+        let mut s = test_state();
+        s.data_dir = dir.join("data");
+        let err = s.save_settings().expect_err("write must fail");
+        assert!(err.contains("Could not save settings"), "{err}");
+        let err = s.save_history().expect_err("write must fail");
+        assert!(err.contains("Could not save history"), "{err}");
+        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]
@@ -322,7 +586,7 @@ mod tests {
         s.settings.llm_backend = "s1_mini".into();
         s.settings.llm_enabled = true;
         s.settings.language = "auto".into();
-        s.save_settings();
+        s.save_settings().unwrap();
         s.settings = Settings::default();
         s.load_settings();
         assert_eq!(s.settings.language, "en");

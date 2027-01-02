@@ -52,10 +52,16 @@ pub(crate) fn default_talk_key() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Settings {
+    /// `#[serde(default)]` on every persisted field: a settings file written
+    /// by an older or newer build that is missing a field must still load,
+    /// with only that field taking its default — never reset the whole file.
+    #[serde(default = "default_model_id")]
     pub model_id: String,
     /// BCP-47 code or "auto". Passed to whisper-cli `-l`; Parakeet v3 is
     /// multilingual without a language flag.
+    #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default = "default_true")]
     pub auto_paste: bool,
     /// Cleanup level (Wispr Flow "Auto Cleanup" lite): "off" | "light"
     /// (filler words only) | "full" (fillers + punctuation tidy).
@@ -69,7 +75,8 @@ pub(crate) struct Settings {
     /// macOS: Fn | FnCtrl | LeftCtrl | RightCtrl | LeftAlt | RightAlt | LeftCmd | RightCmd | CtrlCmd | F9 | CtrlAltSpace.
     #[serde(default = "default_talk_key")]
     pub hotkey_key: String,
-    /// "hold" (default, macOS-like: down starts, up stops) | "toggle".
+    /// "hold" (default, macOS-like: down starts, up stops) | "toggle" | "double_tap".
+    #[serde(default = "default_recording_mode")]
     pub recording_mode: String,
     /// Preferred input device name. `None` = OS default.
     #[serde(default)]
@@ -143,8 +150,20 @@ pub(crate) struct Settings {
     pub s1_context: String,
 }
 
+fn default_model_id() -> String {
+    crate::models::default_model_id()
+}
+
+fn default_language() -> String {
+    "auto".to_owned()
+}
+
 fn default_cleanup() -> String {
     "full".to_owned()
+}
+
+fn default_recording_mode() -> String {
+    "hold".to_owned()
 }
 
 fn default_true() -> bool {
@@ -425,6 +444,10 @@ mod tests {
         }"#;
         let s: Settings = serde_json::from_str(json).expect("legacy settings");
         assert!(s.onboarded, "missing onboarded must default true");
+        assert_eq!(s.cleanup, "full");
+        assert!(!s.translate);
+        assert_eq!(s.hotkey_key, "RightCtrl");
+        assert_eq!(s.recording_mode, "hold");
         assert!(
             s.segment_dictation,
             "legacy settings get segmented dictation"
@@ -441,6 +464,31 @@ mod tests {
         assert_eq!(s.s1_styling, "semi-formal");
         assert_eq!(s.s1_structure, "prose");
         assert_eq!(s.s1_context, "general");
+    }
+
+    #[test]
+    fn settings_missing_any_subset_of_fields_still_load() {
+        // Each of the four formerly-required fields can be absent without
+        // failing the whole deserialize; present fields are preserved.
+        for missing in ["model_id", "language", "auto_paste", "recording_mode"] {
+            let mut v = serde_json::to_value(Settings::default()).unwrap();
+            v.as_object_mut().unwrap().remove(missing);
+            v["cleanup"] = serde_json::Value::String("light".into());
+            let s: Settings = serde_json::from_value(v)
+                .unwrap_or_else(|e| panic!("missing {missing} must load: {e}"));
+            let d = Settings::default();
+            assert_eq!(s.model_id, d.model_id, "missing {missing}");
+            assert_eq!(s.language, d.language, "missing {missing}");
+            assert_eq!(s.auto_paste, d.auto_paste, "missing {missing}");
+            assert_eq!(s.recording_mode, d.recording_mode, "missing {missing}");
+            assert_eq!(s.cleanup, "light", "present fields are kept ({missing})");
+        }
+        // Even an empty object deserializes to the defaults.
+        let empty: Settings = serde_json::from_str("{}").expect("empty object loads");
+        assert_eq!(empty.model_id, Settings::default().model_id);
+        assert_eq!(empty.language, "auto");
+        assert!(empty.auto_paste);
+        assert_eq!(empty.recording_mode, "hold");
     }
 
     #[test]

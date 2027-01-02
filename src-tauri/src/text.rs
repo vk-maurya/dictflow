@@ -66,20 +66,39 @@ pub fn sort_dictionary(entries: &mut [DictionaryEntry]) {
     });
 }
 
-fn dictionary_path(data_dir: &Path) -> std::path::PathBuf {
+pub(crate) fn dictionary_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("dictionary.json")
 }
 
+/// Load the dictionary. A damaged `dictionary.json` is moved aside as
+/// `dictionary.json.corrupt-<ts>` and `.bak` is tried; what happened is left
+/// in `notices` for the caller to log or show. It is never silently wiped.
+pub fn load_dictionary_with_notices(
+    data_dir: &Path,
+    notices: &mut Vec<String>,
+) -> Vec<DictionaryEntry> {
+    let (entries, notice) = crate::persist::load_with_backup(&dictionary_path(data_dir), |b| {
+        serde_json::from_slice::<Vec<DictionaryEntry>>(b).ok()
+    });
+    if let Some(notice) = notice {
+        notices.push(notice);
+    }
+    entries.unwrap_or_default()
+}
+
 pub fn load_dictionary(data_dir: &Path) -> Vec<DictionaryEntry> {
-    std::fs::read(dictionary_path(data_dir))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    let mut notices = Vec::new();
+    let entries = load_dictionary_with_notices(data_dir, &mut notices);
+    for notice in notices {
+        log::warn!("dictionary: {notice}");
+    }
+    entries
 }
 
 pub fn save_dictionary(data_dir: &Path, entries: &[DictionaryEntry]) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(entries)?;
-    std::fs::write(dictionary_path(data_dir), bytes)?;
+    crate::persist::write_atomic(&dictionary_path(data_dir), &bytes)
+        .map_err(|e| anyhow::anyhow!("Could not save dictionary: {e}"))?;
     Ok(())
 }
 
