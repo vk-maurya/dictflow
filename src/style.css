@@ -25,13 +25,17 @@
   --card: #ffffff;
   --border: #eceae4;
   --text: #1a1a18;
-  --muted: #8a8880;
+  /* #6f6d66 clears WCAG AA 4.5:1 on #ffffff (5.18), #f7f6f3 (4.79),
+     #f4f6fb (4.79) and the warn-card #fff8e8 (4.89). */
+  --muted: #6f6d66;
   --ink: #171717;
   --accent: #f5b942;
   --lavender: #eeeef2;
-  --green: #2e7d4f;
+  /* #276d44: 6.26 on white, 5.33 on its own 12% pill tint (was 4.30). */
+  --green: #276d44;
   --red: #c93a3e;
-  --amber: #b97a1a;
+  /* #8a5a0f: 5.92 on white, 4.99 on its own 12% pill tint (was 3.58 / 3.14). */
+  --amber: #8a5a0f;
   --radius: 16px;
   --shadow: 0 1px 2px rgba(20, 18, 12, 0.04);
   --font: "Inter Variable", Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
@@ -129,6 +133,12 @@ button, .btn {
 }
 button:hover { filter: brightness(1.12); }
 button:disabled { opacity: 0.45; cursor: default; filter: none; }
+/* Visible keyboard focus. --ink is 16:1+ on the page/card surfaces (the amber
+   accent is only 1.76:1 on white); dark surfaces below switch to the accent. */
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.hero-banner :focus-visible,
+.toast :focus-visible { outline-color: var(--accent); }
+.nav button:focus-visible { outline-offset: -2px; }
 button.ghost { background: #efece6; color: var(--ink); }
 button.danger-ghost { background: none; border: 1px solid #e4c8c8; color: #a33; }
 button.small { padding: 7px 14px; font-size: 12.5px; }
@@ -149,6 +159,12 @@ select, input[type="text"], input[type="password"], textarea {
 }
 select:focus, input[type="text"]:focus, input[type="password"]:focus, textarea:focus {
   box-shadow: inset 0 0 0 1.5px var(--ink);
+}
+/* The field rule above sets outline:none; restore a real focus ring for
+   keyboard users with higher specificity than input[type="text"]. */
+input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
 }
 textarea {
   border-radius: 14px;
@@ -273,7 +289,8 @@ label.check { display: flex; gap: 9px; align-items: center; cursor: pointer; }
   border-bottom: 1px solid var(--border);
   align-items: start;
 }
-.tl-row:hover .tl-actions { opacity: 1; }
+.tl-row:hover .tl-actions,
+.tl-row:focus-within .tl-actions { opacity: 1; }
 .tl-time { color: var(--muted); font-size: 13px; padding-top: 2px; white-space: nowrap; }
 .tl-text { line-height: 1.55; }
 .tl-actions { opacity: 0; display: flex; gap: 4px; transition: opacity 0.15s; }
@@ -460,7 +477,9 @@ label.check { display: flex; gap: 9px; align-items: center; cursor: pointer; }
   background: #efece6; display: inline-block;
 }
 .heat-cell.b0 { background: #efece6; }
-.heat-cell.b1 { background: #d4d0bc; }
+/* Lowest activity level was nearly indistinguishable from empty by fill alone
+   (#d4d0bc vs #efece6); the outline adds a non-colour cue for "has activity". */
+.heat-cell.b1 { background: #d4d0bc; border: 1px solid #6f6a55; }
 .heat-cell.b2 { background: #a8b592; }
 .heat-cell.b3 { background: #5f7f4d; }
 .heat-cell.b4 { background: #2e7d4f; }
@@ -477,6 +496,7 @@ label.check { display: flex; gap: 9px; align-items: center; cursor: pointer; }
   gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--border);
 }
 .set-row:last-child { border-bottom: 0; }
+.set-row label { cursor: pointer; }
 .set-row .desc { font-size: 12.5px; color: var(--muted); margin-top: 3px; max-width: 430px; }
 .warn-card { background: #fff8e8; }
 .tiny { font-size: 12px; }
@@ -547,4 +567,15 @@ label.check { display: flex; gap: 9px; align-items: center; cursor: pointer; }
   background: var(--red);
   border-radius: 5px;
   transition: width 0.08s linear;
+}
+
+/* ---------- Reduced motion ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .mic-btn.recording { animation: none; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
