@@ -112,7 +112,7 @@ jobs:
           CLAUDE_REVIEW_EOF
 
           2. Then, AFTER the categorized comment is posted, submit a formal PR review with `gh pr review`:
-          - Verdict READY TO MERGE (no MUST-HAVE and no SHOULD-HAVE findings): submit an approving review:
+          - Verdict READY TO MERGE (no FIX REQUIRED findings): submit an approving review:
 
           gh pr review ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --approve --body-file - <<'CLAUDE_REVIEW_EOF'
           Claude Reviewer: READY TO MERGE - no blocking findings.
@@ -125,7 +125,7 @@ jobs:
           CLAUDE_REVIEW_EOF
 
             Submit only one of these two reviews, not both.
-          - Verdict CHANGES REQUIRED (at least one MUST-HAVE or SHOULD-HAVE finding): submit a request-changes review:
+          - Verdict CHANGES REQUIRED (at least one FIX REQUIRED finding): submit a request-changes review:
 
           gh pr review ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --request-changes --body-file - <<'CLAUDE_REVIEW_EOF'
           Claude Reviewer: CHANGES REQUIRED - <brief summary of the blocking findings>.
@@ -149,10 +149,9 @@ jobs:
           - Limit yourself to the most important findings (max 10). Quality over quantity.
           - If the PR is small and clean, say so briefly - do not invent issues.
 
-          CATEGORIZE every finding into exactly one of:
-          - MUST-HAVE (blocks merge): bugs, security vulnerabilities, data loss/corruption, broken builds or functionality, secrets/credentials committed.
-          - SHOULD-HAVE (blocks merge): missing error handling for realistic failures, missing tests for significant new logic, race conditions, resource leaks, notable performance problems, API contract violations.
-          - NICE-TO-HAVE (does NOT block merge): refactoring opportunities, naming improvements, minor performance tweaks, documentation suggestions.
+          CATEGORIZE every finding into exactly one of TWO sections:
+          - FIX REQUIRED (blocks merge): real defects that must be fixed before merge — bugs, security vulnerabilities, data loss/corruption, broken builds or functionality, secrets/credentials committed, missing error handling for realistic failures, missing tests for significant new logic, race conditions, resource leaks, notable performance problems, API contract violations.
+          - SUGGESTIONS (non-blocking): improvements that do NOT block merge — refactoring opportunities, naming improvements, minor performance tweaks, extra tests, documentation suggestions. They will be handled as follow-ups, not as merge blockers.
 
           POST THE COMMENT IN EXACTLY THIS MARKDOWN FORMAT:
 
@@ -160,20 +159,17 @@ jobs:
 
           **Verdict summary:** <one-sentence overall assessment>
 
-          ### 🔴 MUST-HAVE (blocks merge)
+          ### 🔴 FIX REQUIRED (blocks merge)
           <for each: `file:line` — issue, why it matters, trigger scenario. Write "None" if empty.>
 
-          ### 🟡 SHOULD-HAVE (blocks merge)
-          <same format. Write "None" if empty.>
-
-          ### 🟢 NICE-TO-HAVE (non-blocking)
+          ### 🟢 SUGGESTIONS (non-blocking)
           <same format. Write "None" if empty.>
 
           ---
           VERDICT: <READY TO MERGE | CHANGES REQUIRED>
 
           RULES FOR THE VERDICT LINE
-          - Use `VERDICT: CHANGES REQUIRED` if there is at least one MUST-HAVE or SHOULD-HAVE finding; otherwise use `VERDICT: READY TO MERGE`.
+          - Use `VERDICT: CHANGES REQUIRED` if there is at least one FIX REQUIRED finding; otherwise (only SUGGESTIONS or nothing) use `VERDICT: READY TO MERGE`.
           - The `VERDICT:` line must be the final non-empty line of the comment, written exactly as `VERDICT: READY TO MERGE` or `VERDICT: CHANGES REQUIRED`, with nothing after it (no trailing notes, links, or HTML comments), and there must be exactly one `VERDICT:` line in the comment. The merge gate reads only this final line.
           - If your verdict is READY TO MERGE, never write the phrase `CHANGES REQUIRED` anywhere in the comment.
           - Always post a NEW comment for this review; do not edit or rely on an earlier review comment. Only comments posted by the workflow's own bot identity during this run are accepted by the gate.
@@ -273,7 +269,7 @@ jobs:
           fi
           echo "$VERDICT_COMMENT" | tail -5
           if [ "$CHANGES_VERDICTS" -gt 0 ]; then
-            echo "::error::Claude review found blocking issues (MUST-HAVE or SHOULD-HAVE)"
+            echo "::error::Claude review found blocking issues (FIX REQUIRED)"
             exit 1
           fi
           if [ "$TOTAL_VERDICTS" -gt 1 ]; then
