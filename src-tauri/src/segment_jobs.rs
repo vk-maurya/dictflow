@@ -325,7 +325,12 @@ impl SegmentSession {
         let cuts = self.segmenter.feed(new);
         for cut in &cuts {
             let slice = &all[self.last_cut..cut.index];
-            let samples = text::resample_linear(slice, self.rate, SEGMENT_RATE);
+            // Device rates are validated at capture; resample_linear only
+            // fails on a zero/absurd rate, in which case skip the segment.
+            let Ok(samples) = text::resample_linear(slice, self.rate, SEGMENT_RATE) else {
+                self.last_cut = cut.index;
+                continue;
+            };
             let stt = self.stt.clone();
             let worker = self.worker.get_or_insert_with(|| SegmentWorker::spawn(stt));
             worker.enqueue(samples, cut.kind == CutKind::Forced);
@@ -342,7 +347,7 @@ impl SegmentSession {
         let tail = &all[self.last_cut.min(all.len())..];
         Some(FinishedSegments {
             worker,
-            tail_16k: text::resample_linear(tail, self.rate, SEGMENT_RATE),
+            tail_16k: text::resample_linear(tail, self.rate, SEGMENT_RATE).unwrap_or_default(),
             cuts: self.cuts,
             source_label: self.source_label,
         })
