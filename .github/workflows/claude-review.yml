@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   review:
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:
@@ -63,17 +63,14 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ -z "${ANTHROPIC_AUTH_TOKEN:-}" ]; then
-            echo "::error::ROUTERPLUS_API_KEY secret is not set or empty (fork PRs do not receive repository secrets); cannot run Claude review."
-            exit 1
-          fi
-          mkdir -p "$CLAUDE_CONFIG_DIR"
           # Snapshot the bot comment ids that already exist before this run, so
           # the gate can only accept a verdict comment posted by THIS run. Write
           # to a temp file, move it into place only after the full paginated
           # fetch succeeded, then create a success marker the gate requires. A
           # failed or partial fetch therefore never leaves a snapshot the gate
-          # would trust.
+          # would trust. This runs BEFORE the provider-secret check, so a
+          # missing secret is reported by the gate as the real cause instead of
+          # an unverified snapshot error.
           SNAPSHOT="$RUNNER_TEMP/claude-review-existing-comments.txt"
           SNAPSHOT_TMP="$RUNNER_TEMP/claude-review-existing-comments.txt.tmp"
           SNAPSHOT_OK="$RUNNER_TEMP/claude-review-snapshot.ok"
@@ -83,6 +80,11 @@ jobs:
             | tr -d '\r' | sort -n > "$SNAPSHOT_TMP"
           mv -f "$SNAPSHOT_TMP" "$SNAPSHOT"
           touch "$SNAPSHOT_OK"
+          if [ -z "${ANTHROPIC_AUTH_TOKEN:-}" ]; then
+            echo "::error::ROUTERPLUS_API_KEY secret is not set or empty (fork PRs and Dependabot PRs do not receive repository secrets); cannot run Claude review."
+            exit 1
+          fi
+          mkdir -p "$CLAUDE_CONFIG_DIR"
           cat > "$RUNNER_TEMP/claude-review-prompt.txt" <<'CLAUDE_PROMPT'
           You are "Claude Reviewer", an automated senior code reviewer for this repository.
 
