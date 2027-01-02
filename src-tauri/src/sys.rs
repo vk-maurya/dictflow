@@ -26,8 +26,8 @@ pub(crate) fn open_mic_settings() -> Result<(), String> {
 }
 
 /// Open macOS System Settings → Privacy & Security → Accessibility.
-/// On other platforms this is a no-op (the command is never called from the frontend).
-#[tauri::command]
+/// Called from `perm.rs` (macOS request path); not an IPC command. No-op on other platforms.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn open_accessibility_settings() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -37,8 +37,8 @@ pub(crate) fn open_accessibility_settings() -> Result<(), String> {
 }
 
 /// Open macOS System Settings → Privacy & Security → Input Monitoring.
-/// On other platforms this is a no-op (the command is never called from the frontend).
-#[tauri::command]
+/// Called from `perm.rs` (macOS request path); not an IPC command. No-op on other platforms.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn open_input_monitoring_settings() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {

@@ -51,8 +51,7 @@ html:active, body:active { cursor: grabbing; }
 }
 
 #pill.transcribing,
-#pill.refining,
-#pill.copychip {
+#pill.refining {
   width: 148px;
   height: 20px;
   padding: 0 14px;
@@ -130,8 +129,7 @@ html:active, body:active { cursor: grabbing; }
   min-height: 0;
 }
 #pill.vertical.transcribing,
-#pill.vertical.refining,
-#pill.vertical.copychip {
+#pill.vertical.refining {
   width: 20px;
   height: 148px;
   padding: 12px 0;
@@ -174,5 +172,4 @@ html:active, body:active { cursor: grabbing; }
   white-space: nowrap;
 }
 #pill.transcribing .status,
-#pill.refining .status,
-#pill.copychip .status { display: block; }
+#pill.refining .status { display: block; }

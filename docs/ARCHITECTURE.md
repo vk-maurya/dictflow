@@ -103,7 +103,7 @@ state (`Arc<Mutex<…>>`, `Arc<AtomicBool>`, `mpsc::Sender`).
 | `shortcuts.rs` | Parse/validate paste-last, copy-last, and refine-selection shortcut strings |
 | `refine.rs` | Selected-text refine: capture result, cleanup-model call, shortcut orchestration |
 | `devices.rs` | Mic pick + fallback + peak/RMS (no cpal) |
-| `overlay.rs` | Pill dock snap + copy-chip window |
+| `overlay.rs` | Pill dock snap geometry (pure, tested) |
 | `onboarding.rs` | First-run wizard step machine |
 
 ## Frontend (`src/`)

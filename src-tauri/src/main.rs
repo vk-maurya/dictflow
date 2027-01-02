@@ -61,7 +61,7 @@ use crate::dictation::{cancel_dictation, toggle_recording, transcribe_file};
 use crate::models::EngineKind;
 use crate::perm::{get_permissions, request_permission};
 use crate::state::AppState;
-use crate::sys::{open_accessibility_settings, open_input_monitoring_settings, open_mic_settings};
+use crate::sys::open_mic_settings;
 
 /// Start a hotkey-owned take and announce it to the UI. Shared by the toggle,
 /// double-tap and hold starts.
@@ -415,25 +415,18 @@ pub fn run() {
             test_audio_api,
             toggle_recording,
             cancel_dictation,
-            copy_last,
-            paste_last,
-            snap_overlay,
-            set_overlay_pose,
             set_overlay_hit_rect,
             set_overlay_drag,
             begin_overlay_move,
             move_overlay_by,
             end_overlay_move,
             onboard_step,
-            copy_chip_open,
             transcribe_file,
             delete_model,
             delete_text_model,
             get_audio_devices,
             test_microphone,
             open_mic_settings,
-            open_accessibility_settings,
-            open_input_monitoring_settings,
             get_permissions,
             request_permission,
             read_audio_file

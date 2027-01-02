@@ -53,7 +53,7 @@ const canvas = () => document.getElementById("wave") as HTMLCanvasElement | null
 function setPhase(next: Phase): void {
   if (phase === next) return;
   phase = next;
-  pill()?.classList.remove("idle", "recording", "transcribing", "refining", "copychip");
+  pill()?.classList.remove("idle", "recording", "transcribing", "refining");
   pill()?.classList.add(next);
   reportHitRect();
   const status = document.getElementById("status");
