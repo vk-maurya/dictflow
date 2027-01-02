@@ -1414,8 +1414,8 @@ function viewDictionary(): string {
     </div>
     <div class="card"><h3>Add ${dictTab === "snippet" ? "snippet" : "vocab"}</h3>
       <div class="add-form">
-        <label class="field narrow">You say<input type="text" id="dict-trigger" placeholder="${dictTab === "snippet" ? "sign off" : "my email"}"</label>
-        <label class="field narrow">Inserted<input type="text" id="dict-repl" placeholder="${dictTab === "snippet" ? "Best regards, …" : "you@example.com"}"</label>
+        <label class="field narrow">You say<input type="text" id="dict-trigger" placeholder="${dictTab === "snippet" ? "sign off" : "my email"}"></label>
+        <label class="field narrow">Inserted<input type="text" id="dict-repl" placeholder="${dictTab === "snippet" ? "Best regards, …" : "you@example.com"}"></label>
         <label class="check"><input type="checkbox" id="dict-ww" checked> Whole word</label>
         <button id="dict-add">Add</button>
       </div>
