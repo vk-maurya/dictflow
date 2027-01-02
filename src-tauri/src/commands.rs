@@ -1572,7 +1572,7 @@ pub(crate) fn set_settings(
     Ok(settings)
 }
 
-#[tauri::command]
+/// Global-shortcut helper (Copy last). Called from `main.rs`, not the frontend.
 pub(crate) fn copy_last(state: State<'_, Mutex<AppState>>) -> Result<String, String> {
     let text = last_text(&state.lock().unwrap())
         .ok_or_else(|| "nothing to copy — dictate first".to_owned())?;
@@ -1581,7 +1581,7 @@ pub(crate) fn copy_last(state: State<'_, Mutex<AppState>>) -> Result<String, Str
     Ok(format!("copied: {}", truncate(&text, 80)))
 }
 
-#[tauri::command]
+/// Global-shortcut helper (Paste last). Called from `main.rs`, not the frontend.
 pub(crate) fn paste_last(
     app: tauri::AppHandle,
     state: State<'_, Mutex<AppState>>,
@@ -1596,11 +1596,6 @@ pub(crate) fn paste_last(
     };
     paste_text(&app, &text, paste_target_for(&app, saved)).map_err(|e| format!("{e:#}"))?;
     Ok(format!("pasted: {}", truncate(&text, 80)))
-}
-
-#[tauri::command]
-pub(crate) fn snap_overlay(x: i32, y: i32, screen_w: i32, screen_h: i32) -> overlay::OverlayPose {
-    overlay::snap_to_edge(x, y, screen_w, screen_h, overlay::PILL_W, overlay::PILL_H)
 }
 
 /// The overlay webview reports the pill's morphed footprint (logical px,
@@ -1623,8 +1618,8 @@ pub(crate) fn set_overlay_drag(active: bool) {
     crate::hover::set_press(active);
 }
 
-#[tauri::command]
-#[allow(clippy::too_many_arguments)] // mirrors the overlay pose fields the UI sends
+/// Saves the dropped pill position. Called by `end_overlay_move`, not the frontend.
+#[allow(clippy::too_many_arguments)] // placement needs the full saved pose
 pub(crate) fn set_overlay_pose(
     app: tauri::AppHandle,
     state: State<'_, Mutex<AppState>>,
@@ -1703,15 +1698,6 @@ pub(crate) fn onboard_step(current: String, backward: bool) -> Result<String, St
         onboarding::next(step)
     };
     Ok(next.as_str().to_owned())
-}
-
-#[tauri::command]
-pub(crate) fn copy_chip_open(pasted_unix_ms: u64) -> bool {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    overlay::copy_chip_visible(pasted_unix_ms, now, overlay::COPY_CHIP_MS)
 }
 
 #[tauri::command]

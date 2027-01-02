@@ -13,7 +13,6 @@ use crate::engine::{
     polish_cfg, run_file_transcription, run_segmented, run_transcription, segment_stt,
     SttSettings, TranscribeInput, TranscriptResult,
 };
-use crate::overlay;
 use crate::paste::{paste_target_for, paste_text, remember_paste_target};
 use crate::segment_jobs::{next_take_id, SegmentSession};
 use crate::segmenter::{find_vad_model, make_source};
@@ -39,14 +38,10 @@ struct DeviceFallback {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct CommittedEvent {
     text: String,
-    chip_ms: u64,
 }
 
 pub(crate) fn committed(text: String) -> CommittedEvent {
-    CommittedEvent {
-        text,
-        chip_ms: overlay::COPY_CHIP_MS,
-    }
+    CommittedEvent { text }
 }
 
 pub(crate) fn set_transcribing(app: &tauri::AppHandle, on: bool) {

@@ -1,4 +1,4 @@
-//! Overlay pill geometry + copy-chip visibility. No window handles.
+//! Overlay pill geometry. No window handles.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,8 +14,6 @@ pub const MARGIN: i32 = 16;
 /// Logical pixels above the screen bottom so the pill clears the Windows
 /// taskbar (~40) and the macOS Dock (~68–80) on Retina displays.
 pub const BOTTOM_MARGIN: i32 = 108;
-pub const COPY_CHIP_SECS: u64 = 10;
-pub const COPY_CHIP_MS: u64 = COPY_CHIP_SECS * 1000;
 /// Offset `< 0` (or `0` on a fresh install) means center along the docked edge.
 pub const OFFSET_CENTER: i32 = -1;
 
@@ -62,6 +60,7 @@ impl DockEdge {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // returned by `snap_to_edge`, which only tests call
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayPose {
     pub x: i32,
@@ -79,6 +78,7 @@ fn max_bottom_y(screen_h: i32, pill_h: i32) -> i32 {
 }
 
 /// Snap a dragged origin to the nearest screen edge.
+#[cfg_attr(not(test), allow(dead_code))] // frontend snaps via `set_overlay_pose`; kept for tests
 pub fn snap_to_edge(
     x: i32,
     y: i32,
@@ -238,10 +238,6 @@ pub fn pose_to_xy(
     }
 }
 
-pub fn copy_chip_visible(pasted_unix_ms: u64, now_unix_ms: u64, window_ms: u64) -> bool {
-    now_unix_ms >= pasted_unix_ms && now_unix_ms - pasted_unix_ms < window_ms
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,13 +280,6 @@ mod tests {
             PILL_H,
         );
         assert_eq!((x, y), (snapped.x, snapped.y));
-    }
-
-    #[test]
-    fn copy_chip_window() {
-        assert!(copy_chip_visible(0, 9_999, COPY_CHIP_MS));
-        assert!(!copy_chip_visible(0, 10_001, COPY_CHIP_MS));
-        assert!(!copy_chip_visible(100, 50, COPY_CHIP_MS));
     }
 
     #[test]

@@ -2435,7 +2435,7 @@ async function boot(): Promise<void> {
     const fill = document.getElementById("level-fill");
     if (fill) fill.style.width = `${Math.round(Math.min(livePeak, 1) * 100)}%`;
   });
-  await listen<{ text: string; chip_ms?: number }>("dictflow://committed", (e) => {
+  await listen<{ text: string }>("dictflow://committed", (e) => {
     lastResult = e.payload.text;
     if (view === "dictate") renderView();
   });
