@@ -274,6 +274,38 @@ fn spawn_segmenter(app: tauri::AppHandle) {
     });
 }
 
+/// Who started the live take. Only a talk-key take is owned by the hotkey
+/// (a key release must not stop a UI/mic-button-started recording in hold
+/// mode, and Cancel only cancels a take the talk key started).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TakeSource {
+    /// UI toggle, tray item, or Ctrl+Alt+Space.
+    Toggle,
+    /// Talk-key edge: toggle-mode press, double-tap start, or hold press.
+    Hotkey,
+}
+
+/// Start a live take and announce it: capture, claim `hotkey_owned` for the
+/// talk key, emit device fallback, emit `recording(true)`, spawn the level
+/// ticker. Shared by the UI toggle and the three talk-key start paths.
+pub(crate) fn start_take(
+    app: &tauri::AppHandle,
+    state: &Mutex<AppState>,
+    source: TakeSource,
+) -> anyhow::Result<()> {
+    let (preferred, choice) = {
+        let mut s = state.lock().unwrap();
+        let preferred = s.settings.audio_device.clone();
+        let choice = start_recording(&mut s)?;
+        s.hotkey_owned = source == TakeSource::Hotkey;
+        (preferred, choice)
+    };
+    emit_device_fallback(app, preferred.as_deref(), &choice);
+    let _ = app.emit(crate::events::RECORDING, true);
+    spawn_record_ticker(app.clone());
+    Ok(())
+}
+
 /// Discard the live recording without transcribing, filing, or pasting
 /// (SpeakType's cancel path: modifier-combo pressed mid-take).
 pub(crate) fn cancel_recording(state: &mut AppState) -> anyhow::Result<()> {
@@ -281,6 +313,22 @@ pub(crate) fn cancel_recording(state: &mut AppState) -> anyhow::Result<()> {
     let (wav, _) = stop_and_save_wav(state)?;
     let _ = std::fs::remove_file(wav);
     Ok(())
+}
+
+/// Cancel the live take and tell the UI recording stopped. Used by the
+/// talk-key Cancel (another key pressed) and Escape edges.
+pub(crate) fn cancel_take(app: &tauri::AppHandle, state: &Mutex<AppState>, reason: &str) {
+    let result = {
+        let mut guard = state.lock().unwrap();
+        cancel_recording(&mut guard)
+    };
+    match result {
+        Ok(()) => {
+            let _ = app.emit(crate::events::RECORDING, false);
+            log::info!("dictation cancelled ({reason})");
+        }
+        Err(e) => log::error!("dictation cancel failed: {e:#}"),
+    }
 }
 
 #[tauri::command]
@@ -360,14 +408,7 @@ pub(crate) async fn toggle_recording(
         return Err("a transcription is already in progress".to_owned());
     }
     if !state.lock().unwrap().recording {
-        let mut s = state.lock().unwrap();
-        let preferred = s.settings.audio_device.clone();
-        let choice = start_recording(&mut s).map_err(|e| e.to_string())?;
-        s.hotkey_owned = false;
-        drop(s);
-        emit_device_fallback(&app, preferred.as_deref(), &choice);
-        let _ = app.emit(crate::events::RECORDING, true);
-        spawn_record_ticker(app.clone());
+        start_take(&app, state.inner(), TakeSource::Toggle).map_err(|e| e.to_string())?;
         return Ok("recording… press hotkey again to transcribe".to_owned());
     }
     stop_transcribe(&app, state).await
