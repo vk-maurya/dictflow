@@ -27,7 +27,9 @@ pub struct Secrets {
 
 /// Keyring service name used on all platforms.
 const KEYRING_SERVICE: &str = "DictFlow";
+#[cfg_attr(target_os = "macos", allow(dead_code))] // macOS keeps secrets in secrets.json
 pub const CRED_AUDIO: &str = "audio_api_key";
+#[cfg_attr(target_os = "macos", allow(dead_code))] // macOS keeps secrets in secrets.json
 pub const CRED_LLM: &str = "llm_api_key";
 
 pub fn secrets_path(data_dir: &Path) -> std::path::PathBuf {
@@ -71,7 +73,7 @@ mod cred {
 pub fn load_secrets(data_dir: &Path) -> Secrets {
     #[cfg(target_os = "macos")]
     {
-        return load_file_secrets(data_dir);
+        load_file_secrets(data_dir)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -93,7 +95,7 @@ pub fn save_secrets(data_dir: &Path, secrets: &Secrets) -> Result<()> {
         if !secrets.llm_api_key.trim().is_empty() {
             current.llm_api_key = secrets.llm_api_key.trim().to_owned();
         }
-        return save_file_secrets(data_dir, &current);
+        save_file_secrets(data_dir, &current)
     }
     #[cfg(not(target_os = "macos"))]
     {

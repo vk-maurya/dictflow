@@ -26,7 +26,7 @@ const VK_F9: i64 = 0x65;
 const VK_F19: i64 = 0x50;
 const VK_ESC: i64 = 53;
 /// Apple Globe / Fn HID usage. Remapped to F19 while Fn is the talk key.
-const GLOBE_HID_USAGE: u64 = 0xFF00_0000_03;
+const GLOBE_HID_USAGE: u64 = 0x00FF_0000_0003;
 const F19_HID_USAGE: u64 = 0x0007_0000_006E;
 
 const FN_MASK: u64 = 0x0080_0000;
@@ -310,7 +310,7 @@ fn fn_usage_key() -> *const std::ffi::c_void {
     unsafe {
         CFStringCreateWithCString(
             std::ptr::null(),
-            b"AppleFnUsageType\0".as_ptr().cast(),
+            c"AppleFnUsageType".as_ptr(),
             CF_STRING_UTF8,
         )
     }
@@ -405,9 +405,7 @@ fn notify_fn_usage_changed() {
         let center = CFNotificationCenterGetDistributedCenter();
         let name = CFStringCreateWithCString(
             std::ptr::null(),
-            b"com.apple.HIToolbox.AppleFnUsageTypeChanged\0"
-                .as_ptr()
-                .cast(),
+            c"com.apple.HIToolbox.AppleFnUsageTypeChanged".as_ptr(),
             CF_STRING_UTF8,
         );
         if !center.is_null() && !name.is_null() {
@@ -801,7 +799,7 @@ mod tests {
         assert!(fn_owns_globe("Fn"));
         assert!(fn_owns_globe("FnCtrl"));
         assert!(!fn_owns_globe("RightCtrl"));
-        assert_eq!(GLOBE_HID_USAGE, 0xFF00_0000_03);
+        assert_eq!(GLOBE_HID_USAGE, 0x00FF_0000_0003);
         assert_eq!(F19_HID_USAGE, 0x0007_0000_006E);
         assert_eq!(VK_F19, 0x50);
     }

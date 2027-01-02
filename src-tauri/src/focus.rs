@@ -180,6 +180,7 @@ pub fn set_window_region(win: &tauri::WebviewWindow, x: i32, y: i32, w: i32, h: 
 /// Repair tao-style drift on the overlay (tauri flag calls can resurrect
 /// caption chrome / drop the layered bit). True = drifted and re-patched.
 /// Cheap no-op when the style is already clean.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // only Windows uses the region style
 pub fn assert_overlay_style(win: &tauri::WebviewWindow) -> bool {
     platform::assert_overlay_style_impl(win)
 }
@@ -668,6 +669,7 @@ mod platform {
     }
 
     /// Nothing recycles macOS styles the way tao does; never drifts.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))] // only Windows uses the region style
     pub fn assert_overlay_style_impl(_win: &tauri::WebviewWindow) -> bool {
         false
     }
@@ -888,11 +890,16 @@ mod platform {
                 if ptr.is_null() { None } else { Some(ptr) }
             }
             unsafe {
-                Some(SpaceFns {
-                    conn: std::mem::transmute(raw(lib, "CGSMainConnectionID")?),
-                    copy: std::mem::transmute(raw(lib, "CGSCopySpaces")?),
-                    add: std::mem::transmute(raw(lib, "CGSAddWindowsToSpaces")?),
-                })
+                let conn: unsafe extern "C" fn() -> i32 =
+                    std::mem::transmute(raw(lib, "CGSMainConnectionID")?);
+                let copy: unsafe extern "C" fn(i32, i32) -> *const std::ffi::c_void =
+                    std::mem::transmute(raw(lib, "CGSCopySpaces")?);
+                let add: unsafe extern "C" fn(
+                    i32,
+                    *const std::ffi::c_void,
+                    *const std::ffi::c_void,
+                ) = std::mem::transmute(raw(lib, "CGSAddWindowsToSpaces")?);
+                Some(SpaceFns { conn, copy, add })
             }
         }
 

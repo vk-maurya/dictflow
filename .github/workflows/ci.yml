@@ -4,9 +4,20 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  # Weekly re-audit: RustSec/npm advisories can be published for an unchanged
+  # lockfile, so run the audit job (and the test matrix) every Monday.
+  schedule:
+    - cron: "17 6 * * 1"
+
+# Least privilege: jobs only need to read the repository. Any job that needs
+# more must opt in with its own `permissions:` block.
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Include the event name so a scheduled run on the default branch does not
+  # cancel (or get cancelled by) a push run on the same ref.
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -22,7 +33,7 @@ jobs:
       - run: npm run build
 
   rust-windows:
-    if: github.event_name == 'workflow_dispatch'
+    # Runs on every push, pull_request and workflow_dispatch.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,7 +63,8 @@ jobs:
         working-directory: src-tauri
 
   rust-macos:
-    if: github.event_name == 'workflow_dispatch'
+    # Runs on every push, pull_request and workflow_dispatch (GitHub-hosted
+    # macos-latest is arm64, matching the aarch64-apple-darwin release target).
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -81,3 +93,47 @@ jobs:
       - name: Tests
         run: cargo test --locked
         working-directory: src-tauri
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      # Production dependencies only (--omit=dev; devDependencies are build-time
+      # tooling and are not shipped). Currently 0 vulnerabilities -> BLOCKING.
+      - name: npm audit (production dependencies, blocking)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      # SEC-12: src-tauri/Cargo.lock currently has 32 known RustSec advisories
+      # (mostly transitive and build-time; see the security/reliability review).
+      # This step is therefore ADVISORY ONLY (continue-on-error) until the
+      # dependency updates land (`cargo update` within semver for serde_json,
+      # url, rustls*, cookie, tokio, quinn*, zip, zstd*, zbus* and the reqwest
+      # default-features/rustls-tls change — handled in a separate PR).
+      # After those updates, remove `continue-on-error: true` to make it
+      # blocking, together with a documented allow-list for unreachable crates.
+      - name: cargo audit (advisory until dependency updates land, non-blocking)
+        id: cargo_audit
+        continue-on-error: true
+        working-directory: src-tauri
+        run: |
+          set +e
+          cargo audit --file Cargo.lock > cargo-audit-report.txt 2>&1
+          status=$?
+          cat cargo-audit-report.txt
+          {
+            echo "### cargo audit report (advisory, exit status: $status)"
+            echo ""
+            echo '```'
+            cat cargo-audit-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
