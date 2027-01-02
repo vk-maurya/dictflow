@@ -57,8 +57,8 @@ export function render(): string {
       • Copy last <code>${esc(settings?.copy_last_key ?? "Shift+Alt+X")}</code>
       • Refine selection <code>${esc(refineKeyLabel(settings?.refine_selection_key))}</code></p>
       <div class="level-meter" id="level-meter" ${status?.recording ? "" : "hidden"}><div id="level-fill" style="width:${Math.round(Math.min(state.livePeak, 1) * 100)}%"></div></div>
-      ${status?.recording ? `<div class="row" style="justify-content:center;margin-top:12px"><button class="danger-ghost small" id="cancel-rec">Cancel (Esc)</button></div>` : ""}
-      <div class="row" style="justify-content:center;margin-top:12px">
+      ${status?.recording ? `<div class="row centered"><button class="danger-ghost small" id="cancel-rec">Cancel (Esc)</button></div>` : ""}
+      <div class="row centered">
         <button class="ghost small" id="file-btn">${ico("file")} Transcribe audio file (WAV)</button>
       </div>
     </div>

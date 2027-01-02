@@ -59,7 +59,7 @@ export function render(): string {
         ${permRow("microphone", "Microphone", "Required to capture your voice.", !!perms?.microphone)}
         ${permRow("accessibility", "Accessibility", "Required for Fn and paste. DictFlow must appear in the Accessibility app list.", !!perms?.accessibility)}
         ${isMac ? permRow("input_monitoring", "Input Monitoring", "Required for Fn / Globe so macOS does not open the emoji panel.", !!perms?.input_monitoring) : ""}
-        ${perms?.talk_key_live ? `<p style="color:var(--green);margin:8px 0 0">Talk key is live. Continue when you are ready.</p>` : perms?.accessibility ? `<p class="muted" style="margin:8px 0 0">Accessibility granted — attaching the talk key…</p>` : ""}
+        ${perms?.talk_key_live ? `<p class="talk-live">Talk key is live. Continue when you are ready.</p>` : perms?.accessibility ? `<p class="talk-live muted">Accessibility granted — attaching the talk key…</p>` : ""}
       </div>`;
   } else if (onboardStep === "mictest") {
     const micHint = isMac
@@ -68,7 +68,7 @@ export function render(): string {
     body = `<h1>Microphone</h1>
       <p class="page-sub">${micHint}</p>
       <div class="card">
-        <div class="row" style="margin-bottom:12px">
+        <div class="row spaced">
           <button class="small" id="mic-refresh">Refresh devices</button>
           <button class="small" id="mic-open-settings">Open microphone settings</button>
           <button class="small" id="mic-test" ${micTesting ? "disabled" : ""}>${micTesting ? "Testing… speak now" : "Test microphone (1.5s)"}</button>

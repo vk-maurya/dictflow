@@ -47,7 +47,7 @@ export function render(): string {
       ${permRow("microphone", "Microphone", "Capture your voice for dictation.", !!perms?.microphone)}
       ${permRow("accessibility", "Accessibility", "Fn talk key + paste Cmd+V. Look for DictFlow in the app list.", !!perms?.accessibility)}
       ${isMac ? permRow("input_monitoring", "Input Monitoring", "Stops the Globe key from opening the emoji panel while DictFlow is open.", !!perms?.input_monitoring) : ""}
-      ${perms?.talk_key_live ? `<p style="color:var(--green);margin:8px 0 0">Talk key is live — hold Fn to dictate.</p>` : perms?.accessibility ? `<p class="muted" style="margin:8px 0 0">Accessibility granted — attaching the talk key…</p>` : ""}
+      ${perms?.talk_key_live ? `<p class="talk-live">Talk key is live — hold Fn to dictate.</p>` : perms?.accessibility ? `<p class="talk-live muted">Accessibility granted — attaching the talk key…</p>` : ""}
     </div>` : "";
   return `
     <h1>Setup</h1>
@@ -57,7 +57,7 @@ export function render(): string {
       ${micPermNote}
       <p class="muted">DictFlow captures from: <b>${esc(status?.audio_device ?? "none found")}</b>
       ${settings?.audio_device ? ` (preferred: ${esc(settings.audio_device)})` : isMac ? " (system default)" : " (Windows default)"}.</p>
-      <div class="row" style="margin-bottom:12px">
+      <div class="row spaced">
         <button class="ghost small" id="mic-use-default">${isMac ? "Use system default" : "Use Windows default"}</button>
         <button class="small" id="mic-refresh">Refresh devices</button>
         <button class="small" id="mic-open-settings">Open microphone settings</button>

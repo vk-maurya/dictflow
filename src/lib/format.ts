@@ -61,15 +61,9 @@ export function fmtClock(sec: number): string {
 }
 
 export function fmtCompact(n: number): string {
-  if (n >= 1_000_000) {
-    const v = n / 1_000_000;
-    return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}M`;
-  }
-  if (n >= 1000) {
-    const v = n / 1000;
-    return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}K`;
-  }
-  return n.toLocaleString();
+  if (n < 1000) return n.toLocaleString();
+  const [v, suffix]: [number, string] = n >= 1_000_000 ? [n / 1_000_000, "M"] : [n / 1000, "K"];
+  return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}${suffix}`;
 }
 
 export function fmtClockTime(ts: number): string {

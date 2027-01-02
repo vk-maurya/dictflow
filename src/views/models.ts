@@ -6,7 +6,7 @@ import { rerenderView } from "../lib/hooks";
 import { ico } from "../lib/icons";
 import { api } from "../lib/ipc";
 import { refreshModels, refreshProvider, refreshSettings, refreshStatus } from "../lib/loaders";
-import { AUDIO_HOSTS, audioHostId, DEFAULT_PROCESS_PROMPT, OPENROUTER_BASE, refineKeyLabel } from "../lib/options";
+import { AUDIO_HOSTS, audioHostId, DEFAULT_PROCESS_PROMPT, OPENROUTER_BASE, optionTags, refineKeyLabel } from "../lib/options";
 import { state } from "../lib/store";
 import { toast } from "../lib/toast";
 import { meter, progressHtml } from "../lib/ui";
@@ -39,14 +39,14 @@ export function render(): string {
       return `<div class="model-card${inUse ? " active" : ""}">
         <div class="model-top">
           <div><div class="model-name">${esc(m.name)}</div>
-          <div class="muted" style="font-size:12px">${esc(m.languages)} • ${esc(m.size_label)}</div></div>
+          <div class="muted tiny">${esc(m.languages)} • ${esc(m.size_label)}</div></div>
           <span class="badge ${m.engine}">${m.engine === "parakeet" ? "Parakeet" : "Whisper"}</span>
         </div>
         <div class="essence">${esc(m.essence)}</div>
         ${meter("Speed", m.speed)}${meter("Accuracy", m.accuracy)}
         ${progress}
         <div class="row">${action}
-          ${m.downloaded ? `<span class="muted" style="font-size:12px">on disk</span><button class="icon-btn" data-del-model="${m.id}" title="Delete model files">${ico("trash")}</button>` : ""}
+          ${m.downloaded ? `<span class="muted tiny">on disk</span><button class="icon-btn" data-del-model="${m.id}" title="Delete model files">${ico("trash")}</button>` : ""}
         </div>
       </div>`;
     })
@@ -102,24 +102,24 @@ export function render(): string {
           <div class="model-card${s1?.active ? " active" : ""}">
             <div class="model-top">
               <div><div class="model-name">${esc(s1?.name ?? "S1-mini by Superwhisper")}</div>
-              <div class="muted" style="font-size:12px">${esc(s1?.languages ?? "English-only")} • ${esc(s1?.size_label ?? "462 MB model + local runtime")}</div></div>
+              <div class="muted tiny">${esc(s1?.languages ?? "English-only")} • ${esc(s1?.size_label ?? "462 MB model + local runtime")}</div></div>
               <span class="badge s1">Text cleanup</span>
             </div>
             <div class="essence">Removes fillers and false starts, then fixes spelling, capitalization, punctuation, numbers, dates, and email formatting.</div>
             ${s1Progress ? progressHtml("s1-mini", s1Progress.file, s1Progress.pct) : ""}
             <div class="row">
-              ${s1?.downloading ? `<button class="ghost small" data-cancel-dl="s1-mini">Cancel</button>` : !s1Ready ? `<button class="small" id="s1-install">Install model and runtime</button>` : `<span class="muted" style="font-size:12px">Ready on this device</span><button class="ghost small" id="s1-remove">Remove</button>`}
+              ${s1?.downloading ? `<button class="ghost small" data-cancel-dl="s1-mini">Cancel</button>` : !s1Ready ? `<button class="small" id="s1-install">Install model and runtime</button>` : `<span class="muted tiny">Ready on this device</span><button class="ghost small" id="s1-remove">Remove</button>`}
             </div>
           </div>
           <div class="provider-grid">
             <label class="field">Writing style<select id="s1-styling">
-              ${[["casual","Casual"],["semi-casual","Semi-casual"],["semi-formal","Semi-formal"],["formal","Formal"]].map(([v,l]) => `<option value="${v}" ${styling === v ? "selected" : ""}>${l}</option>`).join("")}
+              ${optionTags([["casual","Casual"],["semi-casual","Semi-casual"],["semi-formal","Semi-formal"],["formal","Formal"]], styling)}
             </select></label>
             <label class="field">Structure<select id="s1-structure">
-              ${[["prose","Prose"],["lists","Lists when appropriate"]].map(([v,l]) => `<option value="${v}" ${structure === v ? "selected" : ""}>${l}</option>`).join("")}
+              ${optionTags([["prose","Prose"],["lists","Lists when appropriate"]], structure)}
             </select></label>
             <label class="field">Context<select id="s1-context">
-              ${[["general","General"],["email","Email"]].map(([v,l]) => `<option value="${v}" ${context === v ? "selected" : ""}>${l}</option>`).join("")}
+              ${optionTags([["general","General"],["email","Email"]], context)}
             </select></label>
           </div>
           <div class="set-row">
@@ -146,7 +146,7 @@ export function render(): string {
             : ""
         }
         ${showConn ? `<div class="provider-grid">
-          <label class="field">Preset<select id="llm-preset">${presets.map(([v, l]) => `<option value="${v}" ${s?.llm_preset === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          <label class="field">Preset<select id="llm-preset">${optionTags(presets, s?.llm_preset)}</select></label>
           <label class="field span-all"><span class="field-head">Process prompt
             <button type="button" class="ghost small" id="llm-prompt-reset">Reset to default</button></span>
             <textarea id="llm-custom" rows="4" placeholder="${esc(DEFAULT_PROCESS_PROMPT)}">${esc(processPromptFor(s?.llm_preset ?? "clean", s?.llm_custom_prompt ?? ""))}</textarea>
