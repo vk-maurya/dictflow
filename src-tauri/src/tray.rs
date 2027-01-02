@@ -303,14 +303,8 @@ fn apply_overlay_visibility_inner(app: &tauri::AppHandle) {
     let Some(win) = app.get_webview_window("overlay") else {
         return;
     };
-    let settings = app
-        .state::<Mutex<AppState>>()
-        .lock()
-        .ok()
-        .map(|s| s.settings.clone());
-    let Some(settings) = settings else {
-        return;
-    };
+    let state = app.state::<Mutex<AppState>>();
+    let settings = crate::state::lock_state(state.inner()).settings.clone();
     if !settings.overlay_enabled {
         let _ = win.hide();
         return;

@@ -178,9 +178,7 @@ pub(crate) fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let entered = {
             let state = app.state::<Mutex<AppState>>();
-            let Ok(s) = state.lock() else {
-                return;
-            };
+            let s = crate::state::lock_state(state.inner());
             let ok = gate_enter(&s.refine_busy, s.recording, s.transcribing);
             if !ok {
                 log::info!(
@@ -197,7 +195,9 @@ pub(crate) fn start(app: tauri::AppHandle) {
         }
         let worker = app.clone();
         let result = tokio::task::spawn_blocking(move || blocking_refine(worker)).await;
-        if let Ok(mut s) = app.state::<Mutex<AppState>>().lock() {
+        {
+            let st = app.state::<Mutex<AppState>>();
+            let mut s = crate::state::lock_state(st.inner());
             s.refining = false;
             gate_leave(&s.refine_busy);
         }
@@ -216,11 +216,10 @@ pub(crate) fn start(app: tauri::AppHandle) {
 
 fn blocking_refine(app: tauri::AppHandle) -> Result<(), Notice> {
     paste::remember_paste_target(&app);
-    let target = app
-        .state::<Mutex<AppState>>()
-        .lock()
-        .ok()
-        .and_then(|s| s.paste_target);
+    let target = {
+        let st = app.state::<Mutex<AppState>>();
+        crate::state::lock_state(st.inner()).paste_target
+    };
     let fg = crate::focus::foreground_handle();
     let ours = crate::focus::our_handles(&app);
     let focus_ours = fg.is_some_and(|h| ours.contains(&h));
@@ -254,19 +253,19 @@ fn blocking_refine(app: tauri::AppHandle) -> Result<(), Notice> {
         Capture::Text(text) => text,
     };
 
-    if let Ok(mut s) = app.state::<Mutex<AppState>>().lock() {
-        s.refining = true;
-    }
+    let (settings, data_dir, s1) = {
+        let state_slot = app.state::<Mutex<AppState>>();
+        let mut state = crate::state::lock_state(state_slot.inner());
+        state.refining = true;
+        (
+            state.settings.clone(),
+            state.data_dir.clone(),
+            state.s1_runtime.clone(),
+        )
+    };
     let _ = app.emit(crate::events::REFINING, true);
-
-    let state_slot = app.state::<Mutex<AppState>>();
-    let state = state_slot
-        .lock()
-        .map_err(|_| Notice::error("DictFlow is busy. Try the refine shortcut again."))?;
-    let cfg = polish_cfg(&state.settings, &state.data_dir);
-    let data_dir = state.data_dir.clone();
-    let s1 = state.s1_runtime.clone();
-    drop(state);
+    // Keyring read off the state lock.
+    let cfg = polish_cfg(&settings, &data_dir);
     let rewritten = match refine_selection_text(&cfg, &data_dir, &s1, &text) {
         Ok(value) => {
             log::info!(

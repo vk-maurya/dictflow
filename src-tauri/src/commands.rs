@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 use tauri::{Emitter, Manager, State};
 
 use crate::audio::{
-    default_input_name, resolve_capture_device, start_recording, stop_and_save_wav,
+    default_input_name, finish_capture, install_recording, open_capture, resolve_capture_device,
+    take_active,
 };
 use crate::devices;
 use crate::dictation::{last_text, spawn_record_ticker};
@@ -34,7 +35,7 @@ use crate::settings::{
     Settings, Status,
 };
 use crate::shortcuts;
-use crate::state::AppState;
+use crate::state::{lock_state, AppState};
 use crate::stats::UsageStats;
 use crate::text;
 use crate::text_models;
@@ -42,37 +43,45 @@ use crate::tray::{apply_overlay_visibility, begin_overlay_drag, drag_overlay_by,
 
 #[tauri::command]
 pub(crate) fn get_status(state: State<'_, Mutex<AppState>>) -> Status {
-    let s = state.lock().unwrap();
-    let engine = models::find(&s.settings.model_id)
-        .map(|m| m.engine)
-        .unwrap_or(EngineKind::Whisper);
-    Status {
-        recording: s.recording,
-        model_id: s.settings.model_id.clone(),
-        engine,
-        engine_label: active_speech_engine_label(&s.settings),
-        model_loaded: models::find(&s.settings.model_id)
-            .is_some_and(|m| m.is_downloaded(&s.data_dir)),
-        whisper_binary: resolve_binary(&s.data_dir).map(|p| p.display().to_string()),
-        data_dir: s.data_dir.display().to_string(),
-        audio_device: resolve_capture_device(s.settings.audio_device.as_deref())
-            .ok()
-            .map(|c| c.name)
-            .or_else(default_input_name),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        recommended_model: onboarding::recommended_model_id().to_owned(),
-        transcribing: s.transcribing,
-        refining: s.refining,
-        speech_source: active_speech_source(&s.settings).to_owned(),
-        speech_model: active_speech_id(&s.settings),
-        speech_model_name: active_speech_name(&s.settings),
-        speech_ready: active_speech_ready(&s.settings, &s.data_dir),
-    }
+    // Snapshot the cheap DTO fields + the preferred device under the lock,
+    // then release it before cpal enumeration (`resolve_capture_device` /
+    // `default_input_name`), which can take a while with many endpoints.
+    let (mut status, preferred): (Status, Option<String>) = {
+        let s = lock_state(state.inner());
+        let engine = models::find(&s.settings.model_id)
+            .map(|m| m.engine)
+            .unwrap_or(EngineKind::Whisper);
+        let status = Status {
+            recording: s.recording,
+            model_id: s.settings.model_id.clone(),
+            engine,
+            engine_label: active_speech_engine_label(&s.settings),
+            model_loaded: models::find(&s.settings.model_id)
+                .is_some_and(|m| m.is_downloaded(&s.data_dir)),
+            whisper_binary: resolve_binary(&s.data_dir).map(|p| p.display().to_string()),
+            data_dir: s.data_dir.display().to_string(),
+            audio_device: None,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            recommended_model: onboarding::recommended_model_id().to_owned(),
+            transcribing: s.transcribing,
+            refining: s.refining,
+            speech_source: active_speech_source(&s.settings).to_owned(),
+            speech_model: active_speech_id(&s.settings),
+            speech_model_name: active_speech_name(&s.settings),
+            speech_ready: active_speech_ready(&s.settings, &s.data_dir),
+        };
+        (status, s.settings.audio_device.clone())
+    };
+    status.audio_device = resolve_capture_device(preferred.as_deref())
+        .ok()
+        .map(|c| c.name)
+        .or_else(default_input_name);
+    status
 }
 
 #[tauri::command]
 pub(crate) fn get_models(state: State<'_, Mutex<AppState>>) -> Vec<ModelStatus> {
-    let s = state.lock().unwrap();
+    let s = lock_state(state.inner());
     models::catalog()
         .into_iter()
         .map(|entry| {
@@ -89,7 +98,7 @@ pub(crate) fn get_models(state: State<'_, Mutex<AppState>>) -> Vec<ModelStatus> 
 
 #[tauri::command]
 pub(crate) fn get_text_model(state: State<'_, Mutex<AppState>>) -> text_models::TextModelStatus {
-    let s = state.lock().unwrap();
+    let s = lock_state(state.inner());
     text_models::status(
         &s.data_dir,
         s.downloading.contains_key(text_models::S1_ID),
@@ -103,7 +112,7 @@ pub(crate) fn select_model(
     id: String,
 ) -> Result<String, String> {
     let entry = models::find(&id).ok_or_else(|| format!("unknown model: {id}"))?;
-    let mut s = state.lock().unwrap();
+    let mut s = lock_state(state.inner());
     s.settings.model_id = id.clone();
     // Catalog "Use" means this local model — leave the online API.
     s.settings.audio_backend = "local".to_owned();
@@ -711,7 +720,7 @@ pub(crate) async fn download_text_model(
     state: State<'_, Mutex<AppState>>,
 ) -> Result<String, String> {
     let (data_dir, cancel) = {
-        let mut s = state.lock().unwrap();
+        let mut s = lock_state(state.inner());
         if s.downloading.contains_key(text_models::S1_ID) {
             return Err("S1-mini download is already in progress".to_owned());
         }
@@ -824,7 +833,7 @@ pub(crate) async fn download_text_model(
         Ok::<(), String>(())
     }
     .await;
-    state.lock().unwrap().downloading.remove(text_models::S1_ID);
+    lock_state(state.inner()).downloading.remove(text_models::S1_ID);
     if result.is_ok() {
         let _ = app.emit(
             crate::events::DOWNLOAD_PROGRESS,
@@ -840,9 +849,11 @@ pub(crate) async fn download_text_model(
 }
 
 #[tauri::command]
-pub(crate) fn delete_text_model(state: State<'_, Mutex<AppState>>) -> Result<String, String> {
+pub(crate) async fn delete_text_model(
+    state: State<'_, Mutex<AppState>>,
+) -> Result<String, String> {
     let (runtime, model_dir, runtime_dir) = {
-        let mut s = state.lock().unwrap();
+        let mut s = lock_state(state.inner());
         if s.downloading.contains_key(text_models::S1_ID) {
             return Err("cancel the S1-mini download before removing it".to_owned());
         }
@@ -859,14 +870,18 @@ pub(crate) fn delete_text_model(state: State<'_, Mutex<AppState>>) -> Result<Str
             text_models::runtime_dir(&s.data_dir),
         )
     };
-    runtime.shutdown();
-    if model_dir.exists() {
-        std::fs::remove_dir_all(&model_dir).map_err(|e| e.to_string())?;
-    }
-    if runtime_dir.exists() {
-        std::fs::remove_dir_all(&runtime_dir).map_err(|e| e.to_string())?;
-    }
-    Ok("removed S1-mini and its local runtime".to_owned())
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        runtime.shutdown();
+        if model_dir.exists() {
+            std::fs::remove_dir_all(&model_dir).map_err(|e| e.to_string())?;
+        }
+        if runtime_dir.exists() {
+            std::fs::remove_dir_all(&runtime_dir).map_err(|e| e.to_string())?;
+        }
+        Ok("removed S1-mini and its local runtime".to_owned())
+    })
+    .await
+    .map_err(|e| format!("delete text model task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -877,7 +892,7 @@ pub(crate) async fn download_model(
 ) -> Result<String, String> {
     let entry = models::find(&id).ok_or_else(|| format!("unknown model: {id}"))?;
     let (data_dir, transcriber, cancel) = {
-        let mut s = state.lock().unwrap();
+        let mut s = lock_state(state.inner());
         if s.downloading.contains_key(&id) {
             return Err("download already in progress".to_owned());
         }
@@ -958,7 +973,7 @@ pub(crate) async fn download_model(
     .await;
 
     {
-        let mut s = state.lock().unwrap();
+        let mut s = lock_state(state.inner());
         s.downloading.remove(&id);
     }
 
@@ -987,7 +1002,7 @@ pub(crate) fn cancel_download(
     state: State<'_, Mutex<AppState>>,
     id: String,
 ) -> Result<String, String> {
-    let s = state.lock().unwrap();
+    let s = lock_state(state.inner());
     let flag = s
         .downloading
         .get(&id)
@@ -1009,60 +1024,88 @@ pub(crate) fn remove_audio_file(audio_path: &Option<String>) {
 
 #[tauri::command]
 pub(crate) fn get_history(state: State<'_, Mutex<AppState>>) -> Vec<HistoryItem> {
-    state.lock().unwrap().history.clone()
+    lock_state(state.inner()).history.clone()
 }
 
 #[tauri::command]
 pub(crate) fn get_stats(state: State<'_, Mutex<AppState>>) -> UsageStats {
-    state.lock().unwrap().stats.clone()
+    lock_state(state.inner()).stats.clone()
 }
 
 #[tauri::command]
-pub(crate) fn delete_history_item(
+pub(crate) async fn delete_history_item(
     state: State<'_, Mutex<AppState>>,
     index: usize,
 ) -> Result<(), String> {
-    let mut s = state.lock().unwrap();
-    if index >= s.history.len() {
-        return Err("history item not found".to_owned());
+    // Lock section: remove + persist history JSON. Audio deletion after.
+    let removed = {
+        let mut s = lock_state(state.inner());
+        if index >= s.history.len() {
+            return Err("history item not found".to_owned());
+        }
+        let item = s.history.remove(index);
+        s.save_history();
+        item.audio_path
+    };
+    if removed.is_some() {
+        tokio::task::spawn_blocking(move || remove_audio_file(&removed))
+            .await
+            .map_err(|e| format!("delete audio task failed: {e}"))?;
     }
-    let item = s.history.remove(index);
-    remove_audio_file(&item.audio_path);
-    s.save_history();
     Ok(())
 }
 
 #[tauri::command]
-pub(crate) fn clear_history(state: State<'_, Mutex<AppState>>) {
-    let mut s = state.lock().unwrap();
-    for item in &s.history {
-        remove_audio_file(&item.audio_path);
-    }
-    s.history.clear();
-    s.save_history();
+pub(crate) async fn clear_history(state: State<'_, Mutex<AppState>>) -> Result<(), String> {
+    // Lock section: take the list + persist the cleared history. The audio
+    // file deletes run in a blocking task without the state lock.
+    let paths: Vec<Option<String>> = {
+        let mut s = lock_state(state.inner());
+        let paths = s
+            .history
+            .iter()
+            .map(|item| item.audio_path.clone())
+            .collect();
+        s.history.clear();
+        s.save_history();
+        paths
+    };
+    tokio::task::spawn_blocking(move || {
+        for p in &paths {
+            remove_audio_file(p);
+        }
+    })
+    .await
+    .map_err(|e| format!("clear history task failed: {e}"))?;
+    Ok(())
 }
 
 /// Read a recording back for in-app playback. Takes only a file *name* and
 /// resolves it inside the recordings dir — never an arbitrary path.
+/// Async + blocking read so a large WAV never stalls the IPC thread.
 #[tauri::command]
-pub(crate) fn read_audio_file(
+pub(crate) async fn read_audio_file(
     state: State<'_, Mutex<AppState>>,
     name: String,
 ) -> Result<Vec<u8>, String> {
     if name.contains(['/', '\\', ':']) || name.contains("..") {
         return Err("invalid file name".to_owned());
     }
-    let s = state.lock().unwrap();
-    let path = s.data_dir.join("recordings").join(&name);
-    if !path.is_file() {
-        return Err("audio file not found".to_owned());
-    }
-    std::fs::read(&path).map_err(|e| e.to_string())
+    let dir = lock_state(state.inner()).data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let path = dir.join("recordings").join(&name);
+        if !path.is_file() {
+            return Err("audio file not found".to_owned());
+        }
+        std::fs::read(&path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("read audio task failed: {e}"))?
 }
 
 #[tauri::command]
 pub(crate) fn get_dictionary(state: State<'_, Mutex<AppState>>) -> Vec<text::DictionaryEntry> {
-    let s = state.lock().unwrap();
+    let s = lock_state(state.inner());
     let mut entries = text::load_dictionary(&s.data_dir);
     text::sort_dictionary(&mut entries);
     entries
@@ -1096,7 +1139,7 @@ pub(crate) fn add_dictionary_entry(
         _ => "vocab",
     }
     .to_owned();
-    let s = state.lock().unwrap();
+    let s = lock_state(state.inner());
     let mut entries = text::load_dictionary(&s.data_dir);
     let mut entry = text::DictionaryEntry::new(new_id("d"), trigger, replacement);
     entry.whole_word = whole_word.unwrap_or(true);
@@ -1113,7 +1156,7 @@ pub(crate) fn set_dictionary_enabled(
     id: String,
     enabled: bool,
 ) -> Result<(), String> {
-    let s = state.lock().unwrap();
+    let s = lock_state(state.inner());
     let mut entries = text::load_dictionary(&s.data_dir);
     entries
         .iter_mut()
@@ -1129,7 +1172,7 @@ pub(crate) fn delete_dictionary_entry(
     state: State<'_, Mutex<AppState>>,
     id: String,
 ) -> Result<(), String> {
-    let s = state.lock().unwrap();
+    let s = lock_state(state.inner());
     let mut entries = text::load_dictionary(&s.data_dir);
     let before = entries.len();
     entries.retain(|e| e.id != id);
@@ -1146,7 +1189,7 @@ pub(crate) fn star_dictionary_entry(
     id: String,
     starred: bool,
 ) -> Result<Vec<text::DictionaryEntry>, String> {
-    let s = state.lock().unwrap();
+    let s = lock_state(state.inner());
     let mut entries = text::load_dictionary(&s.data_dir);
     entries
         .iter_mut()
@@ -1196,7 +1239,7 @@ pub(crate) fn add_symbol_presets(
         ("underscore", "_"),
         ("dash", "-"),
     ];
-    let s = state.lock().unwrap();
+    let s = lock_state(state.inner());
     let mut entries = text::load_dictionary(&s.data_dir);
     for (trigger, replacement) in PRESETS {
         if entries
@@ -1215,38 +1258,47 @@ pub(crate) fn add_symbol_presets(
 }
 
 #[tauri::command]
-pub(crate) fn export_dictionary(
+pub(crate) async fn export_dictionary(
     state: State<'_, Mutex<AppState>>,
     path: String,
 ) -> Result<String, String> {
-    let s = state.lock().unwrap();
-    let entries = text::load_dictionary(&s.data_dir);
-    let bytes = serde_json::to_vec_pretty(&entries).map_err(|e| e.to_string())?;
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    Ok(format!("exported {} rules → {path}", entries.len()))
+    let data_dir = lock_state(state.inner()).data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let entries = text::load_dictionary(&data_dir);
+        let bytes = serde_json::to_vec_pretty(&entries).map_err(|e| e.to_string())?;
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        Ok(format!("exported {} rules → {path}", entries.len()))
+    })
+    .await
+    .map_err(|e| format!("export dictionary task failed: {e}"))?
 }
 
 #[tauri::command]
-pub(crate) fn import_dictionary(
+pub(crate) async fn import_dictionary(
     state: State<'_, Mutex<AppState>>,
     path: String,
 ) -> Result<Vec<text::DictionaryEntry>, String> {
-    let bytes = std::fs::read(&path).map_err(|e| format!("read file: {e}"))?;
-    let mut entries: Vec<text::DictionaryEntry> =
-        serde_json::from_slice(&bytes).map_err(|_| "not a DictFlow dictionary file".to_owned())?;
-    if entries.len() > 1000 {
-        return Err("dictionary file has more than 1000 rules".to_owned());
-    }
-    for e in &mut entries {
-        e.trigger = e.trigger.trim().to_owned();
-        if e.trigger.is_empty() {
-            return Err("dictionary file contains an empty trigger".to_owned());
+    let data_dir = lock_state(state.inner()).data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&path).map_err(|e| format!("read file: {e}"))?;
+        let mut entries: Vec<text::DictionaryEntry> = serde_json::from_slice(&bytes)
+            .map_err(|_| "not a DictFlow dictionary file".to_owned())?;
+        if entries.len() > 1000 {
+            return Err("dictionary file has more than 1000 rules".to_owned());
         }
-        e.id = new_id("d");
-    }
-    let s = state.lock().unwrap();
-    text::save_dictionary(&s.data_dir, &entries).map_err(|e| e.to_string())?;
-    Ok(entries)
+        for e in &mut entries {
+            e.trigger = e.trigger.trim().to_owned();
+            if e.trigger.is_empty() {
+                return Err("dictionary file contains an empty trigger".to_owned());
+            }
+            e.id = new_id("d");
+        }
+        let dir = data_dir.clone();
+        text::save_dictionary(&dir, &entries).map_err(|e| e.to_string())?;
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| format!("import dictionary task failed: {e}"))?
 }
 
 /// Set to `"owner/repo"` once the project is pushed to GitHub to enable the
@@ -1313,10 +1365,8 @@ pub(crate) struct ProviderStatus {
     prompt_presets: HashMap<String, String>,
 }
 
-#[tauri::command]
-pub(crate) fn get_provider_status(state: State<'_, Mutex<AppState>>) -> ProviderStatus {
-    let dir = state.lock().unwrap().data_dir.clone();
-    let s = polish::load_secrets(&dir);
+fn provider_status_for(dir: &Path) -> ProviderStatus {
+    let s = polish::load_secrets(dir);
     ProviderStatus {
         audio_key_masked: polish::mask_key(&s.audio_api_key),
         llm_key_masked: polish::mask_key(&s.llm_api_key),
@@ -1327,92 +1377,130 @@ pub(crate) fn get_provider_status(state: State<'_, Mutex<AppState>>) -> Provider
     }
 }
 
+/// Keyring reads happen in a blocking task, never on the IPC thread.
 #[tauri::command]
-pub(crate) fn set_provider_secrets(
+pub(crate) async fn get_provider_status(
+    state: State<'_, Mutex<AppState>>,
+) -> Result<ProviderStatus, String> {
+    let dir = lock_state(state.inner()).data_dir.clone();
+    tokio::task::spawn_blocking(move || provider_status_for(&dir))
+        .await
+        .map_err(|e| format!("provider status task failed: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn set_provider_secrets(
     state: State<'_, Mutex<AppState>>,
     audio_api_key: Option<String>,
     llm_api_key: Option<String>,
 ) -> Result<ProviderStatus, String> {
-    let dir = state.lock().unwrap().data_dir.clone();
-    let mut s = polish::load_secrets(&dir);
-    if let Some(k) = audio_api_key {
-        if !k.trim().is_empty() && !k.contains('…') {
-            s.audio_api_key = k.trim().to_owned();
+    let dir = lock_state(state.inner()).data_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<ProviderStatus, String> {
+        let mut s = polish::load_secrets(&dir);
+        if let Some(k) = audio_api_key {
+            if !k.trim().is_empty() && !k.contains('…') {
+                s.audio_api_key = k.trim().to_owned();
+            }
         }
-    }
-    if let Some(k) = llm_api_key {
-        if !k.trim().is_empty() && !k.contains('…') {
-            s.llm_api_key = k.trim().to_owned();
+        if let Some(k) = llm_api_key {
+            if !k.trim().is_empty() && !k.contains('…') {
+                s.llm_api_key = k.trim().to_owned();
+            }
         }
-    }
-    polish::save_secrets(&dir, &s).map_err(|e| e.to_string())?;
-    Ok(get_provider_status(state))
+        polish::save_secrets(&dir, &s).map_err(|e| e.to_string())?;
+        Ok(provider_status_for(&dir))
+    })
+    .await
+    .map_err(|e| format!("provider secrets task failed: {e}"))?
 }
 
+/// Up to ~25–60 s of network I/O (S1-mini ensure + LLM polish). Runs in a
+/// blocking task; the state lock is only taken to clone the settings snapshot.
 #[tauri::command]
-pub(crate) fn test_llm(state: State<'_, Mutex<AppState>>) -> Result<String, String> {
+pub(crate) async fn test_llm(state: State<'_, Mutex<AppState>>) -> Result<String, String> {
     let (settings, dir, runtime) = {
-        let s = state.lock().unwrap();
+        let s = lock_state(state.inner());
         (s.settings.clone(), s.data_dir.clone(), s.s1_runtime.clone())
     };
-    let cfg = polish_cfg(&settings, &dir);
-    if cfg.llm_backend == "s1_mini" {
-        let base = runtime
-            .ensure(&dir, cfg.llm_timeout_ms.max(15_000))
-            .map_err(|e| format!("{e:#}"))?;
-        return polish::polish_s1(
-            &base,
-            cfg.llm_timeout_ms.max(15_000),
-            &cfg.s1_styling,
-            &cfg.s1_structure,
-            &cfg.s1_context,
-            "um hello world this is a test",
-        )
-        .map(|text| format!("S1-mini responded: {}", truncate(&text, 80)))
-        .map_err(|e| format!("{e:#}"));
-    }
-    const SAMPLE: &str = "We need to create a multiple pointer. So first thing is when we click it will automatically fix the grammar. Second, if we are talking some pointer, it will automatically fix the pointer. Third, however wherever we need to make the changes.";
-    match polish::polish(&polish::PolishArgs {
-        backend: &cfg.llm_backend,
-        base_url: &cfg.llm_api_base,
-        api_key: &cfg.llm_api_key,
-        model: &cfg.llm_api_model,
-        preset: &cfg.llm_preset,
-        custom_prompt: &cfg.llm_custom_prompt,
-        temperature: cfg.llm_temperature,
-        timeout_ms: cfg.llm_timeout_ms.max(25_000),
-        text: SAMPLE,
-    }) {
-        Ok(Some(text)) => Ok(format!("Cleanup responded: {}", truncate(&text, 500))),
-        Ok(None) => Err("cleanup returned nothing".to_owned()),
-        Err(e) => Err(format!("{e:#}")),
-    }
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let cfg = polish_cfg(&settings, &dir);
+        if cfg.llm_backend == "s1_mini" {
+            let base = runtime
+                .ensure(&dir, cfg.llm_timeout_ms.max(15_000))
+                .map_err(|e| format!("{e:#}"))?;
+            return polish::polish_s1(
+                &base,
+                cfg.llm_timeout_ms.max(15_000),
+                &cfg.s1_styling,
+                &cfg.s1_structure,
+                &cfg.s1_context,
+                "um hello world this is a test",
+            )
+            .map(|text| format!("S1-mini responded: {}", truncate(&text, 80)))
+            .map_err(|e| format!("{e:#}"));
+        }
+        const SAMPLE: &str = "We need to create a multiple pointer. So first thing is when we click it will automatically fix the grammar. Second, if we are talking some pointer, it will automatically fix the pointer. Third, however wherever we need to make the changes.";
+        match polish::polish(&polish::PolishArgs {
+            backend: &cfg.llm_backend,
+            base_url: &cfg.llm_api_base,
+            api_key: &cfg.llm_api_key,
+            model: &cfg.llm_api_model,
+            preset: &cfg.llm_preset,
+            custom_prompt: &cfg.llm_custom_prompt,
+            temperature: cfg.llm_temperature,
+            timeout_ms: cfg.llm_timeout_ms.max(25_000),
+            text: SAMPLE,
+        }) {
+            Ok(Some(text)) => Ok(format!("Cleanup responded: {}", truncate(&text, 500))),
+            Ok(None) => Err("cleanup returned nothing".to_owned()),
+            Err(e) => Err(format!("{e:#}")),
+        }
+    })
+    .await
+    .map_err(|e| format!("llm test task failed: {e}"))?
 }
 
 #[tauri::command]
 pub(crate) async fn test_audio_api(app: tauri::AppHandle) -> Result<String, String> {
-    let (settings, dir) = {
+    let (settings, dir, preferred) = {
         let st = app.state::<Mutex<AppState>>();
-        let mut s = st.lock().unwrap();
+        let s = lock_state(st.inner());
         if s.recording {
             return Err("already recording — stop first".to_owned());
         }
-        start_recording(&mut s).map_err(|e| e.to_string())?;
-        (s.settings.clone(), s.data_dir.clone())
+        (
+            s.settings.clone(),
+            s.data_dir.clone(),
+            s.settings.audio_device.clone(),
+        )
     };
+    // Open the capture off the state lock (cpal enumeration + ready wait).
+    let (_choice, rec) = tokio::task::spawn_blocking(move || open_capture(preferred.as_deref()))
+        .await
+        .map_err(|e| format!("recording start task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    {
+        let st = app.state::<Mutex<AppState>>();
+        install_recording(&mut lock_state(st.inner()), rec, false).map_err(|e| e.to_string())?;
+    }
     let _ = app.emit(crate::events::RECORDING, true);
     spawn_record_ticker(app.clone());
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let wav = {
+    let (rec, data_dir) = {
         let st = app.state::<Mutex<AppState>>();
-        let mut s = st.lock().unwrap();
+        let mut s = lock_state(st.inner());
         if !s.recording {
             return Err("recording stopped early — try again".to_owned());
         }
-        let (wav, _) = stop_and_save_wav(&mut s).map_err(|e| e.to_string())?;
-        wav
+        (take_active(&mut s).map_err(|e| e.to_string())?, s.data_dir.clone())
     };
     let _ = app.emit(crate::events::RECORDING, false);
+    // Wait for the capture thread + write the WAV off the state lock.
+    let wav = tokio::task::spawn_blocking(move || finish_capture(rec, &data_dir))
+        .await
+        .map_err(|e| format!("audio test stop task failed: {e}"))?
+        .map_err(|e| e.to_string())?
+        .wav_path;
     let cfg = polish_cfg(&settings, &dir);
     let samples = match text::load_wav_mono_16k(&wav) {
         Ok(s) => s,
@@ -1454,7 +1542,7 @@ pub(crate) async fn test_audio_api(app: tauri::AppHandle) -> Result<String, Stri
 
 #[tauri::command]
 pub(crate) fn get_settings(state: State<'_, Mutex<AppState>>) -> Settings {
-    let mut s = state.lock().unwrap();
+    let mut s = lock_state(state.inner());
     if let Some((backend, base)) =
         polish::migrate_openrouter(&s.settings.llm_backend, &s.settings.llm_api_base)
     {
@@ -1538,7 +1626,7 @@ pub(crate) fn set_settings(
         &settings.refine_selection_key,
         &[&settings.paste_last_key, &settings.copy_last_key],
     )?;
-    let mut s = state.lock().unwrap();
+    let mut s = lock_state(state.inner());
     if settings.llm_backend == "s1_mini"
         && settings.llm_enabled
         && (!text_models::valid_model_size(&s.data_dir) || !text_models::runtime_ready(&s.data_dir))
@@ -1573,29 +1661,43 @@ pub(crate) fn set_settings(
 }
 
 /// Global-shortcut helper (Copy last). Called from `main.rs`, not the frontend.
-pub(crate) fn copy_last(state: State<'_, Mutex<AppState>>) -> Result<String, String> {
-    let text = last_text(&state.lock().unwrap())
-        .ok_or_else(|| "nothing to copy — dictate first".to_owned())?;
-    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    cb.set_text(text.clone()).map_err(|e| e.to_string())?;
-    Ok(format!("copied: {}", truncate(&text, 80)))
+pub(crate) async fn copy_last(state: State<'_, Mutex<AppState>>) -> Result<String, String> {
+    let text = {
+        let s = lock_state(state.inner());
+        last_text(&s).ok_or_else(|| "nothing to copy — dictate first".to_owned())?
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        cb.set_text(text.clone()).map_err(|e| e.to_string())?;
+        Ok(format!("copied: {}", truncate(&text, 80)))
+    })
+    .await
+    .map_err(|e| format!("copy task failed: {e}"))?
 }
 
 /// Global-shortcut helper (Paste last). Called from `main.rs`, not the frontend.
-pub(crate) fn paste_last(
+/// Clipboard + key injection sleeps ~0.65 s on Windows: never on the IPC
+/// thread. The state lock is only held to read the last text + paste target.
+pub(crate) async fn paste_last(
     app: tauri::AppHandle,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<String, String> {
     remember_paste_target(&app);
     let (text, saved) = {
-        let s = state.lock().unwrap();
+        let s = lock_state(state.inner());
         (
             last_text(&s).ok_or_else(|| "nothing to paste — dictate first".to_owned())?,
             s.paste_target,
         )
     };
-    paste_text(&app, &text, paste_target_for(&app, saved)).map_err(|e| format!("{e:#}"))?;
-    Ok(format!("pasted: {}", truncate(&text, 80)))
+    let paste_app = app.clone();
+    let target = paste_target_for(&app, saved);
+    tokio::task::spawn_blocking(move || {
+        paste_text(&paste_app, &text, target).map_err(|e| format!("{e:#}"))?;
+        Ok(format!("pasted: {}", truncate(&text, 80)))
+    })
+    .await
+    .map_err(|e| format!("paste task failed: {e}"))?
 }
 
 /// The overlay webview reports the pill's morphed footprint (logical px,
@@ -1636,7 +1738,7 @@ pub(crate) fn set_overlay_pose(
     } else {
         overlay::DockEdge::parse(&edge).ok_or_else(|| format!("unknown overlay edge: {edge}"))?
     };
-    let mut s = state.lock().unwrap();
+    let mut s = lock_state(state.inner());
     s.settings.overlay_edge = parsed.as_str().to_owned();
     s.settings.overlay_offset = offset;
     s.settings.overlay_free = free;
@@ -1701,25 +1803,34 @@ pub(crate) fn onboard_step(current: String, backward: bool) -> Result<String, St
 }
 
 #[tauri::command]
-pub(crate) fn delete_model(
+pub(crate) async fn delete_model(
+    app: tauri::AppHandle,
     state: State<'_, Mutex<AppState>>,
     id: String,
 ) -> Result<String, String> {
     let entry = models::find(&id).ok_or_else(|| format!("unknown model: {id}"))?;
-    let mut s = state.lock().unwrap();
-    let dir = entry.dir(&s.data_dir);
-    if dir.exists() {
-        // Note: if the model is currently loaded in the transcriber thread the
-        // OS may hold the files open — then this fails with a sharing
-        // violation and a restart clears it. Same class of issue as any
-        // on-device model manager.
-        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
-    }
-    if s.settings.model_id == id {
-        s.settings.model_id = models::default_model_id();
-        s.save_settings();
-    }
-    Ok(format!("deleted {}", entry.name))
+    let dir = lock_state(state.inner()).data_dir.clone();
+    let dir = entry.dir(&dir);
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        if dir.exists() {
+            // Note: if the model is currently loaded in the transcriber thread
+            // the OS may hold the files open — then this fails with a sharing
+            // violation and a restart clears it. Same class of issue as any
+            // on-device model manager.
+            std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+        }
+        {
+            let st = app.state::<Mutex<AppState>>();
+            let mut s = lock_state(st.inner());
+            if s.settings.model_id == id {
+                s.settings.model_id = models::default_model_id();
+                s.save_settings();
+            }
+        }
+        Ok(format!("deleted {}", entry.name))
+    })
+    .await
+    .map_err(|e| format!("delete model task failed: {e}"))?
 }
 
 #[cfg(test)]

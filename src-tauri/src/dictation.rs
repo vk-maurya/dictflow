@@ -7,7 +7,9 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
-use crate::audio::{finish_recording, start_recording, stop_and_save_wav};
+use crate::audio::{
+    finish_capture, install_recording, open_capture, stop_and_save_wav, take_active,
+};
 use crate::devices;
 use crate::engine::{
     polish_cfg, run_file_transcription, run_segmented, run_transcription, segment_stt,
@@ -17,9 +19,54 @@ use crate::paste::{paste_target_for, paste_text, remember_paste_target};
 use crate::segment_jobs::{next_take_id, SegmentSession};
 use crate::segmenter::{find_vad_model, make_source};
 use crate::session;
-use crate::settings::{active_speech_id, truncate, NewHistory};
-use crate::state::AppState;
+use crate::settings::{active_speech_id, truncate, NewHistory, Settings};
+use crate::state::{lock_samples, lock_state, ActiveRecording, AppState};
 use crate::text;
+
+/// Everything the slow stop path needs, cloned under the state lock so the
+/// lock can be dropped before the capture wait, WAV write, keyring read
+/// (`polish_cfg` → `load_secrets`) and transcription run.
+struct StopInputs {
+    rec: ActiveRecording,
+    data_dir: PathBuf,
+    settings: Settings,
+    transcriber: crate::engine::Transcriber,
+    s1_runtime: crate::s1_runtime::S1Runtime,
+}
+
+fn take_stop_inputs(state: &Mutex<AppState>) -> Result<StopInputs, String> {
+    let mut s = lock_state(state);
+    s.hotkey_owned = false;
+    // `transcribing` is claimed together with the swap so a second stop or a
+    // start attempt sees the take as in flight immediately.
+    let rec = take_active(&mut s).map_err(|e| e.to_string())?;
+    s.transcribing = true;
+    Ok(StopInputs {
+        rec,
+        data_dir: s.data_dir.clone(),
+        settings: s.settings.clone(),
+        transcriber: s.transcriber.clone(),
+        s1_runtime: s.s1_runtime.clone(),
+    })
+}
+
+/// Give up the transcription claim when stopping failed before the normal
+/// `set_transcribing(app, false)` point (capture thread stuck, WAV write
+/// failed, blocking task panicked).
+fn release_transcribing(app: &tauri::AppHandle, state: &Mutex<AppState>) {
+    lock_state(state).transcribing = false;
+    let _ = app.emit(crate::events::TRANSCRIBING, false);
+}
+
+/// Everything `stop_transcribe` gathers outside the lock before the single
+/// short lock section that files the result into history.
+struct StopMeta {
+    wav_path: PathBuf,
+    duration_secs: f64,
+    history_model: String,
+    audio: String,
+    cleanup: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 struct LevelEvent {
@@ -45,9 +92,7 @@ pub(crate) fn committed(text: String) -> CommittedEvent {
 }
 
 pub(crate) fn set_transcribing(app: &tauri::AppHandle, on: bool) {
-    if let Ok(mut s) = app.state::<Mutex<AppState>>().lock() {
-        s.transcribing = on;
-    }
+    lock_state(app.state::<Mutex<AppState>>().inner()).transcribing = on;
     let _ = app.emit(crate::events::TRANSCRIBING, on);
 }
 
@@ -77,16 +122,14 @@ pub(crate) fn spawn_record_ticker(app: tauri::AppHandle) {
             tokio::time::sleep(Duration::from_millis(80)).await;
             let snap = {
                 let st = app.state::<Mutex<AppState>>();
-                let Ok(s) = st.lock() else {
-                    break;
-                };
+                let s = lock_state(st.inner());
                 if !s.recording {
                     break;
                 }
                 let Some(rec) = s.active.as_ref() else {
                     break;
                 };
-                let samples = rec.samples.lock().unwrap();
+                let samples = lock_samples(&rec.samples);
                 let start = samples.len().saturating_sub(1920);
                 let slice = &samples[start..];
                 let level = devices::level_from_samples(slice);
@@ -108,8 +151,9 @@ pub(crate) fn spawn_record_ticker(app: tauri::AppHandle) {
                 },
             );
             if stream_err {
-                let st: State<'_, Mutex<AppState>> = app.state();
-                if let Ok(mut guard) = st.lock() {
+                {
+                    let st: State<'_, Mutex<AppState>> = app.state();
+                    let mut guard = lock_state(st.inner());
                     if guard.recording {
                         let _ = cancel_recording(&mut guard);
                     }
@@ -166,10 +210,12 @@ pub(crate) fn resolve_vad_model(app: &tauri::AppHandle, data_dir: &Path) -> Opti
     find_vad_model(&candidates)
 }
 
-/// Inputs for building a segment session outside the state lock.
+/// Inputs for building a segment session outside the state lock. Settings are
+/// snapshotted under the lock; the keyring read (`polish_cfg`) happens after
+/// the lock is dropped.
 struct SegmentBuild {
     rate: u32,
-    stt: SttSettings,
+    settings: Settings,
     transcriber: crate::engine::Transcriber,
     data_dir: PathBuf,
 }
@@ -184,9 +230,7 @@ fn spawn_segmenter(app: tauri::AppHandle) {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let build: Option<SegmentBuild> = {
                 let st = app.state::<Mutex<AppState>>();
-                let Ok(mut s) = st.lock() else {
-                    break;
-                };
+                let mut s = lock_state(st.inner());
                 if !s.recording || !s.settings.segment_dictation {
                     break;
                 }
@@ -205,7 +249,7 @@ fn spawn_segmenter(app: tauri::AppHandle) {
                 if has_session {
                     if let Some(rec) = s.active.as_mut() {
                         let samples = rec.samples.clone();
-                        let all = samples.lock().unwrap();
+                        let all = lock_samples(&samples);
                         if let Some(session) = rec.segments.as_mut() {
                             session.poll(&all);
                         }
@@ -216,7 +260,7 @@ fn spawn_segmenter(app: tauri::AppHandle) {
                 } else {
                     Some(SegmentBuild {
                         rate,
-                        stt: SttSettings::from_settings(&s.settings, &s.data_dir),
+                        settings: s.settings.clone(),
                         transcriber: s.transcriber.clone(),
                         data_dir: s.data_dir.clone(),
                     })
@@ -224,7 +268,7 @@ fn spawn_segmenter(app: tauri::AppHandle) {
             };
             if let Some(SegmentBuild {
                 rate,
-                stt,
+                settings,
                 transcriber,
                 data_dir,
             }) = build
@@ -233,6 +277,19 @@ fn spawn_segmenter(app: tauri::AppHandle) {
                     let model = vad_model
                         .get_or_insert_with(|| resolve_vad_model(&app, &data_dir))
                         .clone();
+                    // Keyring read off the state lock (and off the async runtime).
+                    let stt = {
+                        let settings_for_cfg = settings.clone();
+                        let dir_for_cfg = data_dir.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            SttSettings::from_settings(&settings_for_cfg, &dir_for_cfg)
+                        })
+                        .await
+                        {
+                            Ok(stt) => stt,
+                            Err(_) => break,
+                        }
+                    };
                     let cfg = stt.segment_cfg();
                     let built = tokio::task::spawn_blocking(move || {
                         let (source, label) = make_source(rate, model.as_deref());
@@ -244,9 +301,7 @@ fn spawn_segmenter(app: tauri::AppHandle) {
                         break;
                     };
                     let st = app.state::<Mutex<AppState>>();
-                    let Ok(mut s) = st.lock() else {
-                        break;
-                    };
+                    let mut s = lock_state(st.inner());
                     let recording = s.recording;
                     match s.active.as_mut() {
                         Some(rec) if Some(rec.started_at) == take_started && recording => {
@@ -280,21 +335,34 @@ pub(crate) enum TakeSource {
     Hotkey,
 }
 
-/// Start a live take and announce it: capture, claim `hotkey_owned` for the
-/// talk key, emit device fallback, emit `recording(true)`, spawn the level
-/// ticker. Shared by the UI toggle and the three talk-key start paths.
-pub(crate) fn start_take(
+/// Start a live take and announce it: snapshot the preferred device under a
+/// short lock, open the capture (cpal enumeration + up to 5 s ready wait)
+/// without it, then publish the recording under a second short lock; claim
+/// `hotkey_owned` for the talk key, emit device fallback, emit
+/// `recording(true)`, spawn the level ticker. Shared by the UI toggle and the
+/// three talk-key start paths.
+pub(crate) async fn start_take(
     app: &tauri::AppHandle,
     state: &Mutex<AppState>,
     source: TakeSource,
 ) -> anyhow::Result<()> {
-    let (preferred, choice) = {
-        let mut s = state.lock().unwrap();
-        let preferred = s.settings.audio_device.clone();
-        let choice = start_recording(&mut s)?;
-        s.hotkey_owned = source == TakeSource::Hotkey;
-        (preferred, choice)
+    let preferred = {
+        let s = lock_state(state);
+        if s.recording || s.transcribing {
+            anyhow::bail!("already recording");
+        }
+        s.settings.audio_device.clone()
     };
+    let pref = preferred.clone();
+    let (choice, rec) = tokio::task::spawn_blocking(move || open_capture(pref.as_deref()))
+        .await
+        .map_err(|e| anyhow::anyhow!("recording start task failed: {e}"))?
+        .map_err(anyhow::Error::msg)?;
+    install_recording(
+        &mut lock_state(state),
+        rec,
+        source == TakeSource::Hotkey,
+    )?;
     emit_device_fallback(app, preferred.as_deref(), &choice);
     let _ = app.emit(crate::events::RECORDING, true);
     spawn_record_ticker(app.clone());
@@ -311,12 +379,22 @@ pub(crate) fn cancel_recording(state: &mut AppState) -> anyhow::Result<()> {
 }
 
 /// Cancel the live take and tell the UI recording stopped. Used by the
-/// talk-key Cancel (another key pressed) and Escape edges.
-pub(crate) fn cancel_take(app: &tauri::AppHandle, state: &Mutex<AppState>, reason: &str) {
-    let result = {
-        let mut guard = state.lock().unwrap();
-        cancel_recording(&mut guard)
+/// talk-key Cancel (another key pressed) and Escape edges. Detaches the
+/// capture under a short lock, then waits for the thread and discards the WAV
+/// off the lock.
+pub(crate) async fn cancel_take(app: &tauri::AppHandle, state: &Mutex<AppState>, reason: &str) {
+    let detached = {
+        let mut s = lock_state(state);
+        s.hotkey_owned = false;
+        take_active(&mut s).ok().map(|rec| (rec, s.data_dir.clone()))
     };
+    let Some((rec, data_dir)) = detached else {
+        return;
+    };
+    let result = tokio::task::spawn_blocking(move || cancel_detached(rec, &data_dir))
+        .await
+        .map_err(|e| anyhow::anyhow!("cancel task failed: {e}"))
+        .and_then(|r| r.map_err(anyhow::Error::msg));
     match result {
         Ok(()) => {
             let _ = app.emit(crate::events::RECORDING, false);
@@ -327,34 +405,66 @@ pub(crate) fn cancel_take(app: &tauri::AppHandle, state: &Mutex<AppState>, reaso
 }
 
 #[tauri::command]
-pub(crate) fn cancel_dictation(
+pub(crate) async fn cancel_dictation(
     app: tauri::AppHandle,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<String, String> {
-    let mut s = state.lock().unwrap();
-    if !s.recording {
-        return Err("not recording".to_owned());
+    let (rec, data_dir) = {
+        let mut s = lock_state(state.inner());
+        if !s.recording {
+            return Err("not recording".to_owned());
+        }
+        s.hotkey_owned = false;
+        let rec = take_active(&mut s).map_err(|e| e.to_string())?;
+        // Keep the in-flight claim so a start attempt cannot slip in while
+        // the capture thread winds down; cleared below.
+        s.transcribing = true;
+        (rec, s.data_dir.clone())
+    };
+    let stopped = tokio::task::spawn_blocking(move || cancel_detached(rec, &data_dir))
+        .await
+        .map_err(|e| format!("cancel task failed: {e}"));
+    if let Err(e) = stopped {
+        release_transcribing(&app, state.inner());
+        return Err(e);
     }
-    cancel_recording(&mut s).map_err(|e| e.to_string())?;
-    s.transcribing = false;
-    drop(s);
+    lock_state(state.inner()).transcribing = false;
     let _ = app.emit(crate::events::RECORDING, false);
     let _ = app.emit(crate::events::TRANSCRIBING, false);
     Ok("cancelled".to_owned())
 }
 
-/// Snapshot the settings the transcription pipeline needs for `wav_path`.
-fn transcribe_input(s: &AppState, wav_path: PathBuf) -> TranscribeInput {
+/// Abandon a detached capture the same way `cancel_recording` does: stop the
+/// thread, write then delete the WAV (drops any segment worker work).
+fn cancel_detached(rec: ActiveRecording, data_dir: &Path) -> Result<(), String> {
+    let take = finish_capture(rec, data_dir).map_err(|e| e.to_string())?;
+    if let Some(finished) = take.segments {
+        finished.worker.cancel();
+    }
+    let _ = std::fs::remove_file(take.wav_path);
+    Ok(())
+}
+
+/// Build the transcription pipeline input off the state lock. Callers clone
+/// the settings, data dir and S1 runtime under a short lock, then call this
+/// inside their blocking task: the dictionary read and the keyring read in
+/// `polish_cfg` are blocking work and must not run under the lock.
+fn transcribe_input(
+    wav_path: PathBuf,
+    settings: &Settings,
+    data_dir: &Path,
+    s1_runtime: crate::s1_runtime::S1Runtime,
+) -> TranscribeInput {
     TranscribeInput {
         wav_path,
-        model_id: s.settings.model_id.clone(),
-        language: s.settings.language.clone(),
-        cleanup: s.settings.cleanup.clone(),
-        translate: s.settings.translate,
-        data_dir: s.data_dir.clone(),
-        dictionary: text::load_dictionary(&s.data_dir),
-        polish: polish_cfg(&s.settings, &s.data_dir),
-        s1_runtime: s.s1_runtime.clone(),
+        model_id: settings.model_id.clone(),
+        language: settings.language.clone(),
+        cleanup: settings.cleanup.clone(),
+        translate: settings.translate,
+        data_dir: data_dir.to_path_buf(),
+        dictionary: text::load_dictionary(data_dir),
+        polish: polish_cfg(settings, data_dir),
+        s1_runtime,
     }
 }
 
@@ -364,12 +474,10 @@ fn transcribe_input(s: &AppState, wav_path: PathBuf) -> TranscribeInput {
 fn finish_transcribe_task(
     app: &tauri::AppHandle,
     wav_path: &Path,
-    result: Result<anyhow::Result<TranscriptResult>, tokio::task::JoinError>,
+    result: Result<anyhow::Result<TranscriptResult>, String>,
 ) -> Result<TranscriptResult, String> {
     set_transcribing(app, false);
-    let result = result
-        .map_err(|e| format!("transcription task failed: {e}"))
-        .and_then(|r| r.map_err(|e| format!("{e:#}")));
+    let result = result.and_then(|r| r.map_err(|e| format!("{e:#}")));
     let result = match result {
         Ok(result) => result,
         Err(e) => {
@@ -399,11 +507,18 @@ pub(crate) async fn toggle_recording(
     state: State<'_, Mutex<AppState>>,
 ) -> Result<String, String> {
     remember_paste_target(&app);
-    if state.lock().unwrap().transcribing {
+    // One snapshot under one short lock; the 5 s capture start runs outside it.
+    let (transcribing, recording) = {
+        let s = lock_state(state.inner());
+        (s.transcribing, s.recording)
+    };
+    if transcribing {
         return Err("a transcription is already in progress".to_owned());
     }
-    if !state.lock().unwrap().recording {
-        start_take(&app, state.inner(), TakeSource::Toggle).map_err(|e| e.to_string())?;
+    if !recording {
+        start_take(&app, state.inner(), TakeSource::Toggle)
+            .await
+            .map_err(|e| e.to_string())?;
         return Ok("recording… press hotkey again to transcribe".to_owned());
     }
     stop_transcribe(&app, state).await
@@ -411,59 +526,90 @@ pub(crate) async fn toggle_recording(
 
 /// Stop the live recording, transcribe, file it in history, and paste.
 /// Shared by the UI toggle, the tray item, and the talk-key handlers.
+///
+/// Lock discipline: the state lock is taken only to swap out the live capture
+/// and snapshot settings, again briefly to clear `transcribing`, and once more
+/// to file the transcript in history. The capture wait (up to 3 s), WAV write,
+/// keyring read inside `polish_cfg`, dictionary read and transcription all
+/// run off the lock — and off the async runtime via `spawn_blocking`.
 pub(crate) async fn stop_transcribe(
     app: &tauri::AppHandle,
     state: State<'_, Mutex<AppState>>,
 ) -> Result<String, String> {
-    // Snapshot everything the heavy work needs, then release the lock.
-    let (input, parakeet, duration_secs, history_model, audio, cleanup, segments) = {
-        let mut s = state.lock().unwrap();
-        s.hotkey_owned = false;
-        let take = finish_recording(&mut s).map_err(|e| e.to_string())?;
-        let (wav, duration_secs, segments) = (take.wav_path, take.duration_secs, take.segments);
-        s.transcribing = true;
-        let history_model = active_speech_id(&s.settings);
-        let cleanup = s.settings.cleanup.clone();
-        let audio = wav.display().to_string();
-        let input = transcribe_input(&s, wav);
-        (
-            input,
-            s.transcriber.clone(),
-            duration_secs,
-            history_model,
-            audio,
-            cleanup,
-            segments,
-        )
+    // 1. Short lock: detach the capture, claim `transcribing`, clone settings.
+    let inputs = match take_stop_inputs(state.inner()) {
+        Ok(inputs) => inputs,
+        Err(e) => return Err(e),
     };
-    set_transcribing(app, true);
+    let StopInputs {
+        rec,
+        data_dir,
+        settings,
+        transcriber,
+        s1_runtime,
+    } = inputs;
+    let _ = app.emit(crate::events::TRANSCRIBING, true);
     let _ = app.emit(crate::events::RECORDING, false);
 
-    // STT + post-processing can take seconds (model load, inference) — keep it
-    // off the async runtime. A segmented take only has its tail left to decode.
-    let wav_for_cleanup = input.wav_path.clone();
-    let result = tokio::task::spawn_blocking(move || match segments {
-        Some(finished) => run_segmented(&input, &parakeet, finished, duration_secs),
-        None => run_transcription(&input, &parakeet),
+    // 2. Outside the lock: wait for the capture thread, clone samples, write
+    //    the WAV, then load dictionary + secrets (keyring) and transcribe.
+    //    STT + post-processing can take seconds — keep it off the async runtime.
+    let history_model = active_speech_id(&settings);
+    let cleanup = settings.cleanup.clone();
+    let stop_task = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let take = finish_capture(rec, &data_dir).map_err(|e| e.to_string())?;
+        let duration_secs = take.duration_secs;
+        let segments = take.segments;
+        let audio = take.wav_path.display().to_string();
+        let input = transcribe_input(take.wav_path, &settings, &data_dir, s1_runtime);
+        let wav_for_cleanup = input.wav_path.clone();
+        // A segmented take only has its tail left to decode.
+        let result = match segments {
+            Some(finished) => run_segmented(&input, &transcriber, finished, duration_secs),
+            None => run_transcription(&input, &transcriber),
+        };
+        Ok((result, wav_for_cleanup, duration_secs, audio))
     })
     .await;
-    let result = finish_transcribe_task(app, &wav_for_cleanup, result)?;
+    let (raw_result, wav_for_cleanup, duration_secs, audio) = match stop_task {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            release_transcribing(app, state.inner());
+            return Err(e);
+        }
+        Err(e) => {
+            release_transcribing(app, state.inner());
+            return Err(format!("transcription task failed: {e}"));
+        }
+    };
+    set_transcribing(app, false);
+    let result = finish_transcribe_task(app, &wav_for_cleanup, Ok(raw_result))?;
+    let meta = StopMeta {
+        wav_path: wav_for_cleanup,
+        duration_secs,
+        history_model,
+        audio,
+        cleanup,
+    };
     let text = result.text.clone();
     if text.is_empty() {
-        let _ = std::fs::remove_file(&wav_for_cleanup);
+        let _ = std::fs::remove_file(&meta.wav_path);
         return Ok("nothing to paste after cleanup".to_owned());
     }
 
+    // 3. Short lock: file into history (also saves history.json) and read the
+    //    paste preferences. The JSON write stays in this section to keep the
+    //    history order identical to the old single-lock path.
     let (auto_paste, saved_target) = {
-        let mut s = state.lock().unwrap();
+        let mut s = lock_state(state.inner());
         s.push_history(NewHistory {
             text: result.text,
             raw_text: result.raw_text,
-            duration_secs,
-            model: history_model,
-            audio_path: Some(audio),
+            duration_secs: meta.duration_secs,
+            model: meta.history_model,
+            audio_path: Some(meta.audio),
             dict_hits: result.dict_hits,
-            cleanup,
+            cleanup: meta.cleanup,
         });
         (s.settings.auto_paste, s.paste_target)
     };
@@ -498,52 +644,69 @@ pub(crate) async fn transcribe_file(
     if !Path::new(&path).is_file() {
         return Err("file not found".to_owned());
     }
-    let owned = {
-        let mut s = state.lock().unwrap();
+    // Short lock: reserve the transcription slot and snapshot what the slow
+    // work needs (file copy, dictionary + keyring read, STT, history write).
+    let (data_dir, settings, transcriber, s1_runtime) = {
+        let mut s = lock_state(state.inner());
         if s.recording || s.transcribing {
             return Err("finish the current recording or transcription first".to_owned());
         }
-        let dir = s.data_dir.join("recordings");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         s.transcribing = true;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        dir.join(format!("file-{stamp}.wav"))
-    };
-    let _ = app.emit(crate::events::TRANSCRIBING, true);
-    // Copy into our recordings folder: playback keeps working if the original
-    // moves, and the webview can load it back by file name.
-    if let Err(error) = std::fs::copy(&path, &owned) {
-        set_transcribing(&app, false);
-        return Err(format!("copy audio file: {error}"));
-    }
-    let (input, parakeet, segment_cfg, data_dir) = {
-        let s = state.lock().unwrap();
-        let segment_cfg = s
-            .settings
-            .segment_dictation
-            .then(|| SttSettings::from_settings(&s.settings, &s.data_dir).segment_cfg());
-        let input = transcribe_input(&s, owned.clone());
         (
-            input,
-            s.transcriber.clone(),
-            segment_cfg,
             s.data_dir.clone(),
+            s.settings.clone(),
+            s.transcriber.clone(),
+            s.s1_runtime.clone(),
         )
     };
-    let segmenting = segment_cfg.map(|cfg| (cfg, resolve_vad_model(&app, &data_dir)));
-    let result =
-        tokio::task::spawn_blocking(move || run_file_transcription(&input, &parakeet, segmenting))
-            .await;
-    let result = finish_transcribe_task(&app, &owned, result)?;
+    let _ = app.emit(crate::events::TRANSCRIBING, true);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let owned = data_dir.join("recordings").join(format!("file-{stamp}.wav"));
+    // Everything slow — the keyring read for segmentation config, the file
+    // copy, dictionary read, `polish_cfg` (keyring) and inference — runs in
+    // blocking tasks with no state lock held.
+    let segmenting = if settings.segment_dictation {
+        let cfg_settings = settings.clone();
+        let cfg_dir = data_dir.clone();
+        let cfg_app = app.clone();
+        match tokio::task::spawn_blocking(move || {
+            let cfg = SttSettings::from_settings(&cfg_settings, &cfg_dir).segment_cfg();
+            (cfg, resolve_vad_model(&cfg_app, &cfg_dir))
+        })
+        .await
+        {
+            Ok(pair) => Some(pair),
+            Err(_) => {
+                release_transcribing(&app, state.inner());
+                return Err("transcription task failed".to_owned());
+            }
+        }
+    } else {
+        None
+    };
+    let source = path;
+    let wav_for_task = owned.clone();
+    let task = tokio::task::spawn_blocking(move || -> Result<anyhow::Result<TranscriptResult>, String> {
+        let dir = data_dir.join("recordings");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // Copy into our recordings folder: playback keeps working if the
+        // original moves, and the webview can load it back by file name.
+        std::fs::copy(&source, &wav_for_task).map_err(|e| format!("copy audio file: {e}"))?;
+        let input = transcribe_input(wav_for_task, &settings, &data_dir, s1_runtime);
+        Ok(run_file_transcription(&input, &transcriber, segmenting))
+    })
+    .await
+    .map_err(|e| format!("transcription task failed: {e}"));
+    let result = finish_transcribe_task(&app, &owned, task.and_then(|r| r))?;
     if result.text.is_empty() {
         let _ = std::fs::remove_file(&owned);
         return Ok("nothing to save after cleanup".to_owned());
     }
     {
-        let mut s = state.lock().unwrap();
+        let mut s = lock_state(state.inner());
         let model = active_speech_id(&s.settings);
         let cleanup = s.settings.cleanup.clone();
         s.push_history(NewHistory {
@@ -564,6 +727,7 @@ pub(crate) async fn transcribe_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::finish_recording;
     use crate::settings::NewHistory;
     use crate::state::test_state;
 
@@ -681,6 +845,32 @@ mod tests {
         assert!(wav.exists());
         assert!(s.active.is_none());
         let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    #[test]
+    fn detached_take_releases_the_state_lock_before_the_wav_is_written() {
+        // The stop path is split into `take_active` (under the lock) and
+        // `finish_capture` (outside it). Prove the WAV only exists after the
+        // second step and that the lock is free in between.
+        let mut s = test_state();
+        s.recording = true;
+        s.active = Some(recording_with_session(talk_pause_talk()));
+        let state = Mutex::new(s);
+        let rec = {
+            let mut guard = lock_state(&state);
+            let rec = take_active(&mut guard).expect("detach");
+            assert!(!guard.recording);
+            assert!(guard.active.is_none());
+            rec
+        };
+        // Lock is released here; another caller can lock immediately while
+        // the capture finishes.
+        let data_dir = lock_state(&state).data_dir.clone();
+        assert!(lock_state(&state).active.is_none());
+        let take = finish_capture(rec, &data_dir).expect("finish");
+        assert!(take.wav_path.exists());
+        assert!(take.segments.is_some());
+        let _ = std::fs::remove_dir_all(&lock_state(&state).data_dir);
     }
 
     #[test]

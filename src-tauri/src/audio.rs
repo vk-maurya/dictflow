@@ -18,7 +18,7 @@ use tauri::State;
 
 use crate::devices;
 use crate::segment_jobs::FinishedSegments;
-use crate::state::{ActiveRecording, AppState};
+use crate::state::{lock_samples, lock_state, ActiveRecording, AppState};
 use crate::text;
 
 fn device_label(dev: &cpal::Device) -> Option<String> {
@@ -199,7 +199,7 @@ fn run_capture(
                 device.build_input_stream(
                     &config,
                     move |data: &[f32], _| {
-                        let mut lock = writer.lock().unwrap();
+                        let mut lock = lock_samples(&writer);
                         append_mono(&mut lock, data, channels, |s| *s);
                     },
                     stream_error_callback(stream_error.clone()),
@@ -211,7 +211,7 @@ fn run_capture(
                 device.build_input_stream(
                     &config,
                     move |data: &[i16], _| {
-                        let mut lock = writer.lock().unwrap();
+                        let mut lock = lock_samples(&writer);
                         append_mono(&mut lock, data, channels, |s| *s as f32 / i16::MAX as f32);
                     },
                     stream_error_callback(stream_error.clone()),
@@ -223,7 +223,7 @@ fn run_capture(
                 device.build_input_stream(
                     &config,
                     move |data: &[u16], _| {
-                        let mut lock = writer.lock().unwrap();
+                        let mut lock = lock_samples(&writer);
                         append_mono(&mut lock, data, channels, |s| {
                             (*s as f32 / u16::MAX as f32) * 2.0 - 1.0
                         });
@@ -252,14 +252,14 @@ fn run_capture(
     }
 }
 
-pub(crate) fn start_recording(state: &mut AppState) -> anyhow::Result<devices::DeviceChoice> {
-    if state.recording {
-        anyhow::bail!("already recording");
-    }
-    state.active = None; // defensive: drop any stale session
-
-    let preferred = state.settings.audio_device.clone();
-    let choice = resolve_capture_device(preferred.as_deref())?;
+/// Resolve the device, start the capture thread and wait (bounded 5 s) until
+/// the stream is actually playing. Does not touch `AppState` and acquires no
+/// lock: callers must run this *without* holding the state lock, then publish
+/// the result with [`install_recording`].
+pub(crate) fn open_capture(
+    preferred: Option<&str>,
+) -> anyhow::Result<(devices::DeviceChoice, ActiveRecording)> {
+    let choice = resolve_capture_device(preferred)?;
 
     let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -287,8 +287,7 @@ pub(crate) fn start_recording(state: &mut AppState) -> anyhow::Result<devices::D
         .context("capture thread did not respond")?
         .map_err(anyhow::Error::msg)?;
 
-    state.recording = true;
-    state.active = Some(ActiveRecording {
+    let rec = ActiveRecording {
         samples,
         sample_rate,
         stop,
@@ -296,8 +295,27 @@ pub(crate) fn start_recording(state: &mut AppState) -> anyhow::Result<devices::D
         started_at: std::time::Instant::now(),
         stream_error,
         segments: None,
-    });
-    Ok(choice)
+    };
+    Ok((choice, rec))
+}
+
+/// Publish a running capture into the state. Short and lock-only: no I/O, no
+/// cpal, no sleeps. If a recording is already active the new capture is
+/// stopped and discarded (a UI click and a hotkey can race on start).
+pub(crate) fn install_recording(
+    state: &mut AppState,
+    rec: ActiveRecording,
+    hotkey_owned: bool,
+) -> anyhow::Result<()> {
+    if state.recording {
+        // Signal the capture thread to drop its stream; it exits on its own.
+        rec.stop.store(true, Ordering::SeqCst);
+        anyhow::bail!("already recording");
+    }
+    state.recording = true;
+    state.hotkey_owned = hotkey_owned;
+    state.active = Some(rec);
+    Ok(())
 }
 
 /// A stopped recording: the saved WAV plus, when the take was segmented while
@@ -317,10 +335,21 @@ pub(crate) fn stop_and_save_wav(state: &mut AppState) -> anyhow::Result<(PathBuf
     Ok((take.wav_path, take.duration_secs))
 }
 
-pub(crate) fn finish_recording(state: &mut AppState) -> anyhow::Result<FinishedTake> {
-    let mut rec = state.active.take().context("not recording")?;
-    let session = rec.segments.take();
+/// Detach the live capture from the state. Lock-only (no waiting, no disk):
+/// the caller drops the state lock and hands the result to [`finish_capture`].
+pub(crate) fn take_active(state: &mut AppState) -> anyhow::Result<ActiveRecording> {
+    let rec = state.active.take().context("not recording")?;
     state.recording = false;
+    Ok(rec)
+}
+
+/// Wait for the capture thread, clone the buffer and write the take to WAV.
+/// Pure blocking work: call without holding the state lock.
+pub(crate) fn finish_capture(
+    mut rec: ActiveRecording,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<FinishedTake> {
+    let session = rec.segments.take();
     let duration_secs = rec.started_at.elapsed().as_secs_f64();
     rec.stop.store(true, Ordering::SeqCst);
 
@@ -334,7 +363,7 @@ pub(crate) fn finish_recording(state: &mut AppState) -> anyhow::Result<FinishedT
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let samples = rec.samples.lock().unwrap().clone();
+    let samples = lock_samples(&rec.samples).clone();
     if samples.is_empty() {
         #[cfg(target_os = "windows")]
         anyhow::bail!(
@@ -353,7 +382,7 @@ pub(crate) fn finish_recording(state: &mut AppState) -> anyhow::Result<FinishedT
     }
     // Each recording gets its own file so History items can play back their
     // audio (SpeakType keeps audioFileURL per item; files die with the item).
-    let dir = state.data_dir.join("recordings");
+    let dir = data_dir.join("recordings");
     std::fs::create_dir_all(&dir).context("create recordings dir")?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -367,6 +396,16 @@ pub(crate) fn finish_recording(state: &mut AppState) -> anyhow::Result<FinishedT
         duration_secs,
         segments,
     })
+}
+
+/// Take the live capture and finish it (wait for the thread, clone samples,
+/// write the WAV). Convenience for callers that already hold the state lock
+/// and do not mind the bounded block (mic tests, cancel, unit tests). The hot
+/// paths (`stop_transcribe`, `toggle_recording`, the hotkey loop) call
+/// [`take_active`] + [`finish_capture`] so the lock is released first.
+pub(crate) fn finish_recording(state: &mut AppState) -> anyhow::Result<FinishedTake> {
+    let rec = take_active(state)?;
+    finish_capture(rec, &state.data_dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -385,12 +424,19 @@ pub(crate) struct AudioDeviceInfo {
 /// List all input devices. Unlike macOS (per-app mic prompt), Windows guards
 /// the mic with a global privacy toggle — if this comes back empty, the
 /// toggle (or a missing mic) is the cause.
+/// cpal enumeration blocks while devices are probed; run it on the blocking
+/// pool and only touch the state lock for the preferred device name.
 #[tauri::command]
-pub(crate) fn get_audio_devices(state: State<'_, Mutex<AppState>>) -> Result<Vec<AudioDeviceInfo>, String> {
-    let preferred = state
-        .lock()
-        .ok()
-        .and_then(|s| s.settings.audio_device.clone());
+pub(crate) async fn get_audio_devices(
+    state: State<'_, Mutex<AppState>>,
+) -> Result<Vec<AudioDeviceInfo>, String> {
+    let preferred = lock_state(state.inner()).settings.audio_device.clone();
+    tokio::task::spawn_blocking(move || list_audio_devices(preferred))
+        .await
+        .map_err(|e| format!("audio devices task failed: {e}"))?
+}
+
+fn list_audio_devices(preferred: Option<String>) -> Result<Vec<AudioDeviceInfo>, String> {
     let host = cpal::default_host();
     let default_name = host.default_input_device().as_ref().and_then(device_label);
     let mut out = Vec::new();
@@ -434,28 +480,31 @@ pub(crate) struct MicTest {
 /// history — the fastest way to tell a dead mic from a broken pipeline.
 #[tauri::command]
 pub(crate) async fn test_microphone(state: State<'_, Mutex<AppState>>) -> Result<MicTest, String> {
-    {
-        let mut s = state.lock().unwrap();
+    // Snapshot + check under the lock, then open the stream without it: cpal
+    // enumeration + the 5 s ready wait must not block every other command.
+    let preferred = {
+        let s = lock_state(state.inner());
         if s.recording {
             return Err("already recording — stop first".to_owned());
         }
-        start_recording(&mut s).map_err(|e| e.to_string())?;
-    }
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let (wav, duration_secs, callbacks) = {
-        let mut s = state.lock().unwrap();
-        let buffered = s
-            .active
-            .as_ref()
-            .map(|a| a.samples.lock().unwrap().len())
-            .unwrap_or(0);
-        let (wav, duration_secs) = stop_and_save_wav(&mut s).map_err(|e| e.to_string())?;
-        (wav, duration_secs, buffered > 0)
+        s.settings.audio_device.clone()
     };
-    let preferred = state
-        .lock()
-        .ok()
-        .and_then(|s| s.settings.audio_device.clone());
+    let (_choice, rec) = tokio::task::spawn_blocking(move || open_capture(preferred.as_deref()))
+        .await
+        .map_err(|e| format!("mic test task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    install_recording(&mut lock_state(state.inner()), rec, false).map_err(|e| e.to_string())?;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (rec, preferred, data_dir) = {
+        let mut s = lock_state(state.inner());
+        let preferred = s.settings.audio_device.clone();
+        let data_dir = s.data_dir.clone();
+        (take_active(&mut s).map_err(|e| e.to_string())?, preferred, data_dir)
+    };
+    let callbacks = !lock_samples(&rec.samples).is_empty();
+    let (wav, duration_secs) = finish_capture(rec, &data_dir)
+        .map_err(|e| e.to_string())
+        .map(|take| (take.wav_path, take.duration_secs))?;
     let choice = resolve_capture_device(preferred.as_deref()).ok();
     let host = cpal::default_host();
     let (device, sample_rate, channels) = choice

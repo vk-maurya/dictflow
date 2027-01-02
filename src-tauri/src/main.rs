@@ -63,10 +63,11 @@ use crate::state::AppState;
 use crate::sys::open_mic_settings;
 
 /// Talk-key start edge: one `start_take` for toggle, double-tap, and hold.
-fn start_hotkey_take(app: &tauri::AppHandle) {
+/// `start_take` opens the capture off the state lock, so it is awaited here.
+async fn start_hotkey_take(app: &tauri::AppHandle) {
     use crate::dictation::{start_take, TakeSource};
     let state = app.state::<Mutex<AppState>>();
-    if let Err(e) = start_take(app, state.inner(), TakeSource::Hotkey) {
+    if let Err(e) = start_take(app, state.inner(), TakeSource::Hotkey).await {
         log::error!("hotkey record failed: {e:#}");
     }
 }
@@ -124,9 +125,7 @@ pub fn run() {
                     }
                     let (paste, copy, refine) = {
                         let st = app.state::<Mutex<AppState>>();
-                        let Ok(s) = st.lock() else {
-                            return;
-                        };
+                        let s = crate::state::lock_state(st.inner());
                         let paste = shortcuts::parse_shortcut(&s.settings.paste_last_key)
                             .ok()
                             .and_then(|sp| crate::hotkey::spec_to_shortcut(&sp).ok());
@@ -146,7 +145,7 @@ pub fn run() {
                         let app = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let state: State<'_, Mutex<AppState>> = app.state();
-                            match crate::commands::paste_last(app.clone(), state) {
+                            match crate::commands::paste_last(app.clone(), state).await {
                                 Ok(msg) => log::info!("{msg}"),
                                 Err(e) => log::error!("paste-last: {e}"),
                             }
@@ -155,7 +154,7 @@ pub fn run() {
                         let app = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let state: State<'_, Mutex<AppState>> = app.state();
-                            match crate::commands::copy_last(state) {
+                            match crate::commands::copy_last(state).await {
                                 Ok(msg) => log::info!("{msg}"),
                                 Err(e) => log::error!("copy-last: {e}"),
                             }
@@ -198,11 +197,9 @@ pub fn run() {
             crate::focus::spawn_overlay_space_follow(app.handle());
             crate::hover::spawn_hover_follow(app.handle().clone());
             crate::focus::spawn_overlay_hover_watch(app.handle());
-            let onboarded = app
-                .state::<Mutex<AppState>>()
-                .lock()
-                .map(|s| s.settings.onboarded)
-                .unwrap_or(false);
+            let onboarded = state::lock_state(app.state::<Mutex<AppState>>().inner())
+                .settings
+                .onboarded;
             if crate::tray::wants_tray_launch(std::env::args(), onboarded) {
                 crate::tray::hide_main_to_tray(app.handle());
             }
@@ -225,7 +222,7 @@ pub fn run() {
                         crate::hotkey::TalkEdge::Pressed => {
                             let (mode, recording, transcribing) = {
                                 let s: State<'_, Mutex<AppState>> = hk_app.state();
-                                let guard = s.lock().unwrap();
+                                let guard = state::lock_state(s.inner());
                                 (
                                     guard.settings.recording_mode.clone(),
                                     guard.recording,
@@ -245,7 +242,7 @@ pub fn run() {
                                             Err(e) => log::error!("dictation error: {e}"),
                                         }
                                     } else {
-                                        start_hotkey_take(&hk_app);
+                                        start_hotkey_take(&hk_app).await;
                                     }
                                 }
                                 "double_tap" => {
@@ -268,7 +265,7 @@ pub fn run() {
                                         if is_double {
                                             // Second tap within 500 ms → start continuous dictation.
                                             last_tap_end = None;
-                                            start_hotkey_take(&hk_app);
+                                            start_hotkey_take(&hk_app).await;
                                         }
                                         // else: first tap — wait for possible second tap (handled in Released).
                                     }
@@ -276,7 +273,7 @@ pub fn run() {
                                 _ => {
                                     // "hold" (default): Pressed starts, Released stops.
                                     if !recording {
-                                        start_hotkey_take(&hk_app);
+                                        start_hotkey_take(&hk_app).await;
                                     }
                                 }
                             }
@@ -284,7 +281,7 @@ pub fn run() {
                         crate::hotkey::TalkEdge::Released => {
                             let (mode, recording, owned) = {
                                 let s: State<'_, Mutex<AppState>> = hk_app.state();
-                                let guard = s.lock().unwrap();
+                                let guard = state::lock_state(s.inner());
                                 (
                                     guard.settings.recording_mode.clone(),
                                     guard.recording,
@@ -312,7 +309,7 @@ pub fn run() {
                         crate::hotkey::TalkEdge::Cancel => {
                             let owned = {
                                 let s: State<'_, Mutex<AppState>> = hk_app.state();
-                                let guard = s.lock().unwrap();
+                                let guard = state::lock_state(s.inner());
                                 guard.recording && guard.hotkey_owned
                             };
                             if owned {
@@ -321,18 +318,19 @@ pub fn run() {
                                     &hk_app,
                                     state.inner(),
                                     "other key pressed",
-                                );
+                                )
+                                .await;
                             }
                         }
                         crate::hotkey::TalkEdge::Escape => {
                             let recording = {
                                 let s: State<'_, Mutex<AppState>> = hk_app.state();
-                                let rec = s.lock().unwrap().recording;
+                                let rec = state::lock_state(s.inner()).recording;
                                 rec
                             };
                             if recording {
                                 let state = hk_app.state::<Mutex<AppState>>();
-                                crate::dictation::cancel_take(&hk_app, state.inner(), "Esc");
+                                crate::dictation::cancel_take(&hk_app, state.inner(), "Esc").await;
                             }
                         }
                     }
@@ -404,14 +402,10 @@ pub fn run() {
                 &event,
                 tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
             ) {
-                let runtime = app
-                    .state::<Mutex<AppState>>()
-                    .lock()
-                    .ok()
-                    .map(|state| state.s1_runtime.clone());
-                if let Some(runtime) = runtime {
-                    runtime.shutdown();
-                }
+                let runtime = state::lock_state(app.state::<Mutex<AppState>>().inner())
+                    .s1_runtime
+                    .clone();
+                runtime.shutdown();
             }
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = &event {

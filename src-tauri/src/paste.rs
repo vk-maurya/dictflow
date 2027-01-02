@@ -24,9 +24,8 @@ pub(crate) fn remember_paste_target(app: &tauri::AppHandle) {
     if !focus::should_remember(fg, &ours) || focus::is_character_palette(fg) {
         return;
     }
-    if let Ok(mut s) = app.state::<Mutex<AppState>>().lock() {
-        s.paste_target = Some(fg);
-    }
+    let s = app.state::<Mutex<AppState>>();
+    crate::state::lock_state(s.inner()).paste_target = Some(fg);
 }
 
 pub(crate) fn paste_target_for(

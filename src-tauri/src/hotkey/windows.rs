@@ -59,11 +59,11 @@ pub fn spawn(app: tauri::AppHandle, tx: tokio::sync::mpsc::UnboundedSender<TalkE
             loop {
                 std::thread::sleep(Duration::from_millis(10));
                 paste::remember_paste_target(&app);
-                let (vks, recording) = app
-                    .state::<Mutex<AppState>>()
-                    .lock()
-                    .map(|s| (hotkey_vks(&s.settings.hotkey_key), s.recording))
-                    .unwrap_or((None, false));
+                let (vks, recording) = {
+                    let st = app.state::<Mutex<AppState>>();
+                    let s = crate::state::lock_state(st.inner());
+                    (hotkey_vks(&s.settings.hotkey_key), s.recording)
+                };
                 if recording {
                     let esc = unsafe { GetAsyncKeyState(0x1B) } < 0;
                     if esc && !was_esc && last_esc.elapsed() > Duration::from_millis(30) {

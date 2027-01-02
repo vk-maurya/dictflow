@@ -22,6 +22,11 @@ pub(crate) struct S1Runtime {
 }
 
 impl S1Runtime {
+    /// Poison-tolerant: a panicked holder leaves no broken invariant here.
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -29,10 +34,7 @@ impl S1Runtime {
     pub(crate) fn ensure(&self, data_dir: &Path, timeout_ms: u64) -> Result<String> {
         let binary = text_models::runtime_binary(data_dir);
         let model = text_models::model_path(data_dir);
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("S1 runtime lock poisoned"))?;
+        let mut state = self.lock_inner();
         let existing_port = state.port;
         if let (Some(child), Some(port)) = (state.child.as_mut(), existing_port) {
             if child.try_wait()?.is_none() && healthy(port, 500, &model) {
@@ -95,16 +97,12 @@ impl S1Runtime {
     }
 
     pub(crate) fn shutdown(&self) {
-        if let Ok(mut state) = self.inner.lock() {
-            stop_locked(&mut state);
-        }
+        stop_locked(&mut self.lock_inner());
     }
 
     #[cfg(test)]
     pub(crate) fn is_running(&self) -> bool {
-        let Ok(mut state) = self.inner.lock() else {
-            return false;
-        };
+        let mut state = self.lock_inner();
         let Some(child) = state.child.as_mut() else {
             return false;
         };
