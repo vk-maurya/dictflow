@@ -96,7 +96,7 @@ state (`Arc<Mutex<…>>`, `Arc<AtomicBool>`, `mpsc::Sender`).
 | `models.rs` | Model catalog (both engines): ids, URLs, sizes, scores |
 | `text.rs` | Pure offline text passes: dictionary, fillers, tidy, smart punctuation, WAV I/O + resampling |
 | `stats.rs` | Lifetime usage ledger (`stats.json`); survives History clear-all |
-| `session.rs` | 19-minute warn / optional 20-minute cap policy |
+| `session.rs` | 19-minute warn / 20-minute cap (default on) / 30-minute hard limit |
 | `segmenter.rs` | Pause-based cutting: `SegmentCfg` profiles, `PauseSource` (Silero / energy), incremental `PauseSegmenter`, offline `plan_cuts_with` |
 | `segment_jobs.rs` | Per-take FIFO `SegmentWorker`, `SegmentSession` (poll / finish / cancel), `join_raw`, `assemble` |
 | `engine.rs` | STT engines, `transcribe_samples`, `postprocess`, `run_transcription`, `run_segmented`, `run_file_transcription` |

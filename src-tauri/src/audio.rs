@@ -172,12 +172,69 @@ fn stream_error_callback(
     }
 }
 
+/// Hard ceiling on one take's in-memory capture buffer, independent of the
+/// `session_cap` setting: 30 minutes at the device rate. At 48 kHz mono that
+/// is ~345 MB of f32; the ticker finishes the take when it is reached.
+pub(crate) const MAX_CAPTURE_SECS: u64 = 30 * 60;
+
+fn push_capped(
+    dst: &mut Vec<f32>,
+    cap: usize,
+    limit_reached: &AtomicBool,
+    data: impl Iterator<Item = f32>,
+    len: usize,
+) {
+    let room = cap.saturating_sub(dst.len());
+    if room == 0 {
+        limit_reached.store(true, Ordering::SeqCst);
+        return;
+    }
+    if len > room {
+        limit_reached.store(true, Ordering::SeqCst);
+    }
+    dst.extend(data.take(room));
+}
+
+/// Convert one callback's interleaved samples to mono, push them onto the
+/// locked recording buffer and enforce the take's hard memory ceiling.
+///
+/// Combines [`append_mono`]'s downmix with [`push_capped`]'s cap: the mono
+/// fast path pushes straight through `push_capped`, and the multi-channel
+/// path averages only complete frames and stops once `cap` mono samples are
+/// buffered. `limit_reached` is flagged as soon as a callback would cross the
+/// ceiling.
+fn append_mono_capped<S>(
+    out: &mut Vec<f32>,
+    data: &[S],
+    channels: usize,
+    cap: usize,
+    limit_reached: &AtomicBool,
+    to_f32: impl Fn(&S) -> f32,
+) {
+    if channels <= 1 {
+        push_capped(out, cap, limit_reached, data.iter().map(to_f32), data.len());
+        return;
+    }
+    let frames = data.len() / channels;
+    let room = cap.saturating_sub(out.len());
+    if room == 0 {
+        limit_reached.store(true, Ordering::SeqCst);
+        return;
+    }
+    if frames > room {
+        limit_reached.store(true, Ordering::SeqCst);
+    }
+    let take_frames = frames.min(room);
+    append_mono(out, &data[..take_frames * channels], channels, to_f32);
+}
+
 fn run_capture(
     ready_tx: mpsc::Sender<Result<u32, String>>,
     samples: Arc<Mutex<Vec<f32>>>,
     stop: Arc<AtomicBool>,
     device_name: String,
     stream_error: Arc<AtomicBool>,
+    limit_reached: Arc<AtomicBool>,
 ) {
     // NOTE: the stream MUST be returned out of this closure — if it is dropped
     // here, capture stops instantly and every recording comes back silent.
@@ -191,16 +248,20 @@ fn run_capture(
         // The buffer, WAV writer and segmenter are all mono, so each callback
         // averages every interleaved frame down to one mono sample.
         let channels = supported.channels() as usize;
+        let cap = (supported.sample_rate() as u64)
+            .saturating_mul(MAX_CAPTURE_SECS)
+            .min(usize::MAX as u64) as usize;
 
         let writer = samples.clone();
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => {
                 let config: cpal::StreamConfig = supported.clone().into();
+                let limit = limit_reached.clone();
                 device.build_input_stream(
                     &config,
                     move |data: &[f32], _| {
                         let mut lock = writer.lock().unwrap();
-                        append_mono(&mut lock, data, channels, |s| *s);
+                        append_mono_capped(&mut lock, data, channels, cap, &limit, |s| *s);
                     },
                     stream_error_callback(stream_error.clone()),
                     None,
@@ -208,11 +269,19 @@ fn run_capture(
             }
             cpal::SampleFormat::I16 => {
                 let config: cpal::StreamConfig = supported.clone().into();
+                let limit = limit_reached.clone();
                 device.build_input_stream(
                     &config,
                     move |data: &[i16], _| {
                         let mut lock = writer.lock().unwrap();
-                        append_mono(&mut lock, data, channels, |s| *s as f32 / i16::MAX as f32);
+                        append_mono_capped(
+                            &mut lock,
+                            data,
+                            channels,
+                            cap,
+                            &limit,
+                            |s| *s as f32 / i16::MAX as f32,
+                        );
                     },
                     stream_error_callback(stream_error.clone()),
                     None,
@@ -220,11 +289,12 @@ fn run_capture(
             }
             cpal::SampleFormat::U16 => {
                 let config: cpal::StreamConfig = supported.clone().into();
+                let limit = limit_reached.clone();
                 device.build_input_stream(
                     &config,
                     move |data: &[u16], _| {
                         let mut lock = writer.lock().unwrap();
-                        append_mono(&mut lock, data, channels, |s| {
+                        append_mono_capped(&mut lock, data, channels, cap, &limit, |s| {
                             (*s as f32 / u16::MAX as f32) * 2.0 - 1.0
                         });
                     },
@@ -265,17 +335,19 @@ pub(crate) fn start_recording(state: &mut AppState) -> anyhow::Result<devices::D
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let stream_error = Arc::new(AtomicBool::new(false));
+    let limit_reached = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = mpsc::channel();
 
     let t_samples = samples.clone();
     let t_stop = stop.clone();
     let t_done = done.clone();
     let t_err = stream_error.clone();
+    let t_limit = limit_reached.clone();
     let t_name = choice.name.clone();
     std::thread::Builder::new()
         .name("dictflow-capture".to_owned())
         .spawn(move || {
-            run_capture(ready_tx, t_samples, t_stop, t_name, t_err);
+            run_capture(ready_tx, t_samples, t_stop, t_name, t_err, t_limit);
             t_done.store(true, Ordering::SeqCst);
         })
         .context("spawn capture thread")?;
@@ -295,6 +367,7 @@ pub(crate) fn start_recording(state: &mut AppState) -> anyhow::Result<devices::D
         done,
         started_at: std::time::Instant::now(),
         stream_error,
+        limit_reached: Some(limit_reached),
         segments: None,
     });
     Ok(choice)
@@ -334,7 +407,10 @@ pub(crate) fn finish_recording(state: &mut AppState) -> anyhow::Result<FinishedT
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let samples = rec.samples.lock().unwrap().clone();
+    // Move the buffer out instead of cloning it: cloning doubled peak memory
+    // on long takes. The capture thread is already stopped, so nothing else
+    // touches the vec.
+    let samples = std::mem::take(&mut *rec.samples.lock().unwrap());
     if samples.is_empty() {
         #[cfg(target_os = "windows")]
         anyhow::bail!(
@@ -658,5 +734,62 @@ mod tests {
         let back = text::load_wav_mono_16k(path).unwrap();
         assert_eq!(back.len(), 1_600);
         // `wav` drops here and removes the file, including on assertion failure.
+    }
+
+    #[test]
+    fn append_mono_capped_stereo_downmixes_and_honours_the_cap() {
+        // 5 stereo frames, cap of 3 mono samples: only 3 frames kept, flagged.
+        let mut out = Vec::new();
+        let limit = AtomicBool::new(false);
+        let stereo: [f32; 10] = [1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0, 5.0, 0.0];
+        append_mono_capped(&mut out, &stereo, 2, 3, &limit, |s| *s);
+        assert_eq!(out, vec![0.5, 1.0, 1.5]);
+        assert!(limit.load(Ordering::SeqCst), "exceeding the cap is flagged");
+        // Once full, later callbacks stay at the cap and stay flagged.
+        let limit2 = AtomicBool::new(false);
+        append_mono_capped(&mut out, &[9.0f32, 9.0], 2, 3, &limit2, |s| *s);
+        assert_eq!(out.len(), 3);
+        assert!(limit2.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn append_mono_capped_mono_matches_push_capped() {
+        let mut out = Vec::new();
+        let limit = AtomicBool::new(false);
+        append_mono_capped(&mut out, &[1.0f32, 2.0, 3.0, 4.0], 1, 3, &limit, |s| *s);
+        assert_eq!(out, vec![1.0, 2.0, 3.0]);
+        assert!(limit.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn append_mono_capped_ignores_a_trailing_partial_frame() {
+        // 1 full stereo frame + 1 stray sample; cap of 3 is not crossed by the
+        // stray sample, so the partial frame is dropped without flagging.
+        let mut out = Vec::new();
+        let limit = AtomicBool::new(false);
+        append_mono_capped(&mut out, &[0.2f32, 0.4, 0.6], 2, 3, &limit, |s| *s);
+        assert_eq!(out.len(), 1);
+        assert!((out[0] - 0.3).abs() < 1e-6);
+        assert!(!limit.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn push_capped_stops_at_the_limit_and_flags_it() {
+        let limit = AtomicBool::new(false);
+        let mut buf: Vec<f32> = Vec::new();
+        push_capped(&mut buf, 5, &limit, [1.0, 2.0, 3.0].into_iter(), 3);
+        assert_eq!(buf, vec![1.0, 2.0, 3.0]);
+        assert!(!limit.load(Ordering::SeqCst), "under the cap is not flagged");
+        push_capped(&mut buf, 5, &limit, [4.0, 5.0, 6.0, 7.0].into_iter(), 4);
+        assert_eq!(buf, vec![1.0, 2.0, 3.0, 4.0, 5.0], "never grows past the cap");
+        assert!(limit.load(Ordering::SeqCst), "overflowing the cap is flagged");
+        // Later callbacks keep the buffer at the cap.
+        push_capped(&mut buf, 5, &limit, [8.0, 9.0].into_iter(), 2);
+        assert_eq!(buf.len(), 5);
+    }
+
+    #[test]
+    fn max_capture_secs_is_the_same_ceiling_as_the_session_hard_cap() {
+        assert_eq!(MAX_CAPTURE_SECS as f64, crate::session::HARD_CAP_SECS);
     }
 }

@@ -13,6 +13,7 @@ pub(crate) const COMMITTED: &str = "dictflow://committed";
 pub(crate) const CLEANUP_FALLBACK: &str = "dictflow://cleanup-fallback";
 pub(crate) const SESSION_WARN: &str = "dictflow://session-warn";
 pub(crate) const DEVICE_FALLBACK: &str = "dictflow://device-fallback";
+pub(crate) const DICTATION_NOTICE: &str = "dictflow://dictation-notice";
 #[cfg(target_os = "macos")]
 pub(crate) const PERMISSIONS: &str = "dictflow://permissions";
 pub(crate) const OVERLAY_EDGE: &str = "dictflow://overlay-edge";
@@ -38,6 +39,7 @@ mod tests {
             super::CLEANUP_FALLBACK,
             super::SESSION_WARN,
             super::DEVICE_FALLBACK,
+            super::DICTATION_NOTICE,
             super::OVERLAY_EDGE,
             super::OVERLAY_HOVER,
         ]

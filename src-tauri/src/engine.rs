@@ -5,7 +5,9 @@
 //! `whisper-cli.exe`).
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
@@ -46,6 +48,20 @@ pub(crate) fn resolve_binary(data_dir: &Path) -> Option<PathBuf> {
 // Parakeet engine: dedicated thread owning the sherpa-onnx recognizer
 // ---------------------------------------------------------------------------
 
+/// Error text for a transcription the user cancelled. Shared so the session
+/// layer can tell a cancel apart from a real failure.
+pub(crate) const TRANSCRIBE_CANCELLED: &str = "transcription cancelled";
+
+/// Shortest wait for one Parakeet decode (covers a cold model load).
+const MIN_DECODE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one decode may take before the transcriber is declared hung:
+/// 30 s for short clips, otherwise twice the audio duration plus 10 s.
+pub(crate) fn decode_timeout(audio_samples_16k: usize) -> Duration {
+    let audio_secs = audio_samples_16k as f64 / 16_000.0;
+    Duration::from_secs_f64(2.0 * audio_secs + 10.0).max(MIN_DECODE_TIMEOUT)
+}
+
 enum EngineJob {
     Preload {
         model_id: String,
@@ -54,28 +70,107 @@ enum EngineJob {
         model_id: String,
         samples_16k: Vec<f32>,
         reply: mpsc::Sender<Result<String, String>>,
+        cancel: Arc<AtomicBool>,
     },
+}
+
+/// Outcome of waiting for the transcriber thread's reply.
+#[derive(Debug, PartialEq, Eq)]
+enum Wait {
+    Reply(Result<String, String>),
+    Cancelled,
+    TimedOut,
+    Disconnected,
+}
+
+/// Wait for a decode reply, giving up promptly on cancel and at `timeout`.
+fn wait_reply(
+    rx: &mpsc::Receiver<Result<String, String>>,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Wait {
+    const POLL: Duration = Duration::from_millis(100);
+    let started = Instant::now();
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Wait::Cancelled;
+        }
+        let left = timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Wait::TimedOut;
+        }
+        match rx.recv_timeout(left.min(POLL)) {
+            Ok(out) => return Wait::Reply(out),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Wait::Disconnected,
+        }
+    }
+}
+
+/// Body of the transcriber worker thread. Boxed in the struct so tests can
+/// swap in a stub worker without a speech model.
+type WorkerLoop = Arc<dyn Fn(mpsc::Receiver<EngineJob>, Arc<PathBuf>) + Send + Sync>;
+
+fn spawn_worker(worker: &WorkerLoop, data_dir: Arc<PathBuf>) -> mpsc::Sender<EngineJob> {
+    let (tx, rx) = mpsc::channel();
+    let worker = worker.clone();
+    std::thread::Builder::new()
+        .name("dictflow-transcriber".to_owned())
+        .spawn(move || worker(rx, data_dir))
+        .expect("spawn transcriber thread");
+    tx
 }
 
 #[derive(Clone)]
 pub(crate) struct Transcriber {
-    tx: mpsc::Sender<EngineJob>,
+    tx: Arc<Mutex<mpsc::Sender<EngineJob>>>,
+    data_dir: Arc<PathBuf>,
+    worker: WorkerLoop,
 }
 
 impl Transcriber {
     pub(crate) fn spawn(data_dir: PathBuf) -> Self {
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("dictflow-transcriber".to_owned())
-            .spawn(move || transcriber_loop(rx, data_dir))
-            .expect("spawn transcriber thread");
-        Transcriber { tx }
+        let data_dir = Arc::new(data_dir);
+        let worker: WorkerLoop = Arc::new(transcriber_loop);
+        let tx = spawn_worker(&worker, data_dir.clone());
+        Transcriber {
+            tx: Arc::new(Mutex::new(tx)),
+            data_dir,
+            worker,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_worker(
+        data_dir: PathBuf,
+        handler: impl Fn(mpsc::Receiver<EngineJob>, Arc<PathBuf>) + Send + Sync + 'static,
+    ) -> Self {
+        let data_dir = Arc::new(data_dir);
+        let worker: WorkerLoop = Arc::new(handler);
+        let tx = spawn_worker(&worker, data_dir.clone());
+        Transcriber {
+            tx: Arc::new(Mutex::new(tx)),
+            data_dir,
+            worker,
+        }
     }
 
     pub(crate) fn preload(&self, model_id: &str) {
-        let _ = self.tx.send(EngineJob::Preload {
-            model_id: model_id.to_owned(),
-        });
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(EngineJob::Preload {
+                model_id: model_id.to_owned(),
+            });
+        }
+    }
+
+    /// Replace the worker thread with a fresh one. The old thread keeps
+    /// whatever decode it is running until that returns, then sees its queue
+    /// closed, drops its recognizer and exits; its reply goes nowhere.
+    fn respawn(&self) {
+        let fresh = spawn_worker(&self.worker, self.data_dir.clone());
+        if let Ok(mut tx) = self.tx.lock() {
+            *tx = fresh;
+        }
     }
 
     /// Blocking decode on the transcriber thread. Call from `spawn_blocking`.
@@ -83,18 +178,64 @@ impl Transcriber {
         &self,
         model_id: &str,
         samples_16k: Vec<f32>,
+        cancel: Arc<AtomicBool>,
     ) -> Result<String, String> {
+        let timeout = decode_timeout(samples_16k.len());
+        self.transcribe_with_timeout(model_id, samples_16k, &cancel, timeout)
+    }
+
+    fn transcribe_with_timeout(
+        &self,
+        model_id: &str,
+        samples_16k: Vec<f32>,
+        cancel: &Arc<AtomicBool>,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(TRANSCRIBE_CANCELLED.to_owned());
+        }
+        let tx = self
+            .tx
+            .lock()
+            .map_err(|_| "transcriber lock poisoned".to_owned())?
+            .clone();
         let (rep_tx, rep_rx) = mpsc::channel();
-        self.tx
-            .send(EngineJob::Transcribe {
-                model_id: model_id.to_owned(),
-                samples_16k,
-                reply: rep_tx,
-            })
-            .map_err(|e| format!("transcriber gone: {e}"))?;
-        rep_rx
-            .recv()
-            .map_err(|e| format!("transcriber dropped reply: {e}"))?
+        if let Err(e) = tx.send(EngineJob::Transcribe {
+            model_id: model_id.to_owned(),
+            samples_16k,
+            reply: rep_tx,
+            cancel: cancel.clone(),
+        }) {
+            // The worker died; bring up a new one for the next take.
+            self.respawn();
+            return Err(format!("transcriber gone: {e}"));
+        }
+        match wait_reply(&rep_rx, cancel, timeout) {
+            Wait::Reply(out) => out,
+            Wait::Cancelled => {
+                // A Parakeet decode cannot be interrupted mid-inference. Start
+                // a fresh worker so the next take does not queue behind the
+                // abandoned decode; its result is dropped when it returns.
+                self.respawn();
+                Err(TRANSCRIBE_CANCELLED.to_owned())
+            }
+            Wait::TimedOut => {
+                log::warn!(
+                    "transcriber timed out after {:.0}s; respawning worker",
+                    timeout.as_secs_f64()
+                );
+                self.respawn();
+                Err(format!(
+                    "transcription timed out after {:.0}s — the speech engine did not respond, \
+                     so it was restarted for the next take",
+                    timeout.as_secs_f64()
+                ))
+            }
+            Wait::Disconnected => {
+                self.respawn();
+                Err("transcriber dropped reply".to_owned())
+            }
+        }
     }
 }
 
@@ -156,7 +297,7 @@ fn decode_parakeet(
         .ok_or_else(|| "transcription was empty".to_owned())
 }
 
-fn transcriber_loop(rx: mpsc::Receiver<EngineJob>, data_dir: PathBuf) {
+fn transcriber_loop(rx: mpsc::Receiver<EngineJob>, data_dir: Arc<PathBuf>) {
     let mut loaded: Option<(String, sherpa_onnx::OfflineRecognizer)> = None;
     for job in rx {
         match job {
@@ -170,7 +311,14 @@ fn transcriber_loop(rx: mpsc::Receiver<EngineJob>, data_dir: PathBuf) {
                 model_id,
                 samples_16k,
                 reply,
+                cancel,
             } => {
+                // A job abandoned before this thread got to it (the caller
+                // cancelled while it sat in the queue) is skipped outright.
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = reply.send(Err(TRANSCRIBE_CANCELLED.to_owned()));
+                    continue;
+                }
                 let out = ensure_parakeet(&mut loaded, &data_dir, &model_id)
                     .and_then(|rec| decode_parakeet(rec, &samples_16k));
                 let _ = reply.send(out);
@@ -193,6 +341,13 @@ pub(crate) struct TranscribeInput {
     pub dictionary: Vec<text::DictionaryEntry>,
     pub polish: PolishCfg,
     pub s1_runtime: S1Runtime,
+    /// Set by `cancel_dictation` to abandon the take in progress.
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// True when `error` is the cancel signal rather than a real failure.
+pub(crate) fn is_cancelled(error: &str) -> bool {
+    error.contains(TRANSCRIBE_CANCELLED)
 }
 
 #[derive(Clone)]
@@ -254,14 +409,14 @@ pub(crate) fn whisper_temp_paths(data_dir: &Path, tag: &str) -> (PathBuf, PathBu
 }
 
 fn transcribe_whisper(
-    data_dir: &Path,
-    model_id: &str,
-    language: &str,
-    translate: bool,
+    stt: &SttSettings,
     wav_16k_path: &Path,
     out_prefix: &Path,
+    cancel: &AtomicBool,
+    timeout: Duration,
 ) -> anyhow::Result<String> {
-    let entry = models::find(model_id).context("unknown model")?;
+    let data_dir = &stt.data_dir;
+    let entry = models::find(&stt.model_id).context("unknown model")?;
     let model_path = entry
         .single_path(data_dir)
         .context("not a single-file model")?;
@@ -289,17 +444,48 @@ fn transcribe_whisper(
         .arg("-of")
         .arg(out_prefix)
         .arg("--no-prints");
-    if language != "auto" && !language.is_empty() {
-        cmd.arg("-l").arg(language);
+    if stt.language != "auto" && !stt.language.is_empty() {
+        cmd.arg("-l").arg(&stt.language);
     }
     // whisper.cpp `--translate` renders English from a foreign-language clip.
     // It needs an explicit source language, so it only applies off-"auto".
-    if translate && language != "auto" && !language.is_empty() {
+    if stt.translate && stt.language != "auto" && !stt.language.is_empty() {
         cmd.arg("--translate");
     }
-    let status = cmd
-        .status()
+    // Unlike Parakeet, the sidecar is a real child process: it can be killed
+    // on cancel or when it overruns the decode timeout.
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("run {}", binary.display()))?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e).with_context(|| format!("wait {}", binary.display()));
+            }
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!(TRANSCRIBE_CANCELLED);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!(
+                "transcription timed out after {:.0}s — whisper-cli was stopped",
+                timeout.as_secs_f64()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     if !status.success() {
         anyhow::bail!("whisper-cli exited with {status}");
     }
@@ -434,22 +620,32 @@ impl SttSettings {
 }
 
 /// Speech-to-text only: mono 16 kHz samples in, raw recognizer text out.
-/// `tag` names temp files (unique per take and segment).
+/// `tag` names temp files (unique per take and segment). `cancel` is checked
+/// before, during (where the engine allows it) and after the blocking call.
 pub(crate) fn transcribe_samples(
     stt: &SttSettings,
     parakeet: &Transcriber,
     samples_16k: Vec<f32>,
     tag: &str,
+    cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<String> {
+    if cancel.load(Ordering::SeqCst) {
+        anyhow::bail!(TRANSCRIBE_CANCELLED);
+    }
     if stt.audio_backend == "openai_compat" {
         let wav = text::wav_bytes_mono_16k(&samples_16k, 16_000)?;
-        return polish::transcribe_openai(
+        let out = polish::transcribe_openai(
             &stt.audio_api_base,
             &stt.audio_api_key,
             &stt.audio_api_model,
             stt.timeout_ms.max(15_000),
             &wav,
-        );
+        )?;
+        // The HTTP request cannot be interrupted; discard the result instead.
+        if cancel.load(Ordering::SeqCst) {
+            anyhow::bail!(TRANSCRIBE_CANCELLED);
+        }
+        return Ok(out);
     }
     let entry = models::find(&stt.model_id).context("unknown model")?;
     match entry.engine {
@@ -457,28 +653,42 @@ pub(crate) fn transcribe_samples(
             let (tmp, prefix) = whisper_temp_paths(&stt.data_dir, tag);
             text::write_wav_mono_16k(&tmp, &samples_16k, 16_000)?;
             let out = transcribe_whisper(
-                &stt.data_dir,
-                &stt.model_id,
-                &stt.language,
-                stt.translate,
+                stt,
                 &tmp,
                 &prefix,
+                cancel,
+                decode_timeout(samples_16k.len()),
             );
             let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::remove_file(prefix.with_extension("txt"));
             out
         }
-        EngineKind::Parakeet => parakeet
-            .transcribe(&stt.model_id, samples_16k)
-            .map_err(anyhow::Error::msg),
+        EngineKind::Parakeet => {
+            // Cancel tokens are per-take (the next take gets a fresh one), so
+            // an abandoned decode can never observe a reset to `false`.
+            parakeet
+                .transcribe(&stt.model_id, samples_16k, cancel.clone())
+                .map_err(anyhow::Error::msg)
+        }
     }
 }
 
 /// STT callback for the segment worker. Each call gets its own temp-file tag.
-pub(crate) fn segment_stt(stt: SttSettings, parakeet: Transcriber, take_id: u64) -> SttFn {
+pub(crate) fn segment_stt(
+    stt: SttSettings,
+    parakeet: Transcriber,
+    take_id: u64,
+    cancel: Arc<AtomicBool>,
+) -> SttFn {
     std::sync::Arc::new(move |index, samples| {
-        transcribe_samples(&stt, &parakeet, samples, &format!("{take_id}-{index}"))
-            .map_err(|e| format!("{e:#}"))
+        transcribe_samples(
+            &stt,
+            &parakeet,
+            samples,
+            &format!("{take_id}-{index}"),
+            &cancel,
+        )
+        .map_err(|e| format!("{e:#}"))
     })
 }
 
@@ -494,7 +704,7 @@ pub(crate) fn run_transcription(
     }
     let stt = SttSettings::from_input(input);
     let tag = format!("{}-full", next_take_id());
-    let raw = transcribe_samples(&stt, parakeet, samples, &tag)?;
+    let raw = transcribe_samples(&stt, parakeet, samples, &tag, &input.cancel)?;
     Ok(postprocess(&raw, duration_secs, input))
 }
 
@@ -532,7 +742,13 @@ pub(crate) fn run_segmented(
     if !tail_silent {
         worker.enqueue(tail_16k, false);
     }
+    if input.cancel.load(Ordering::SeqCst) {
+        worker.cancel();
+    }
     let results = worker.finish();
+    if input.cancel.load(Ordering::SeqCst) {
+        anyhow::bail!(TRANSCRIBE_CANCELLED);
+    }
     let forced = cuts.iter().filter(|c| c.kind == CutKind::Forced).count();
     log::info!(
         "segmented take ({source_label}): {} segments ({} forced cuts), {:.1}s audio, \
@@ -581,15 +797,23 @@ pub(crate) fn run_file_transcription(
         SttSettings::from_input(input),
         parakeet.clone(),
         next_take_id(),
+        input.cancel.clone(),
     );
     let mut worker = SegmentWorker::spawn(stt);
     let ranges = segments_from_cuts(samples.len(), &cuts);
     let last = ranges.len() - 1;
     for (i, r) in ranges.into_iter().enumerate() {
+        if input.cancel.load(Ordering::SeqCst) {
+            worker.cancel();
+            break;
+        }
         let forced = cuts.get(i).is_some_and(|c| c.kind == CutKind::Forced);
         worker.enqueue(samples[r].to_vec(), i < last && forced);
     }
     let results = worker.finish();
+    if input.cancel.load(Ordering::SeqCst) {
+        anyhow::bail!(TRANSCRIBE_CANCELLED);
+    }
     log::info!(
         "segmented file ({label}): {} segments, {:.1}s audio, segments [{}]",
         results.len(),
@@ -840,6 +1064,7 @@ mod tests {
             dictionary: Vec::new(),
             polish: polish_cfg(&settings, &dir),
             s1_runtime: S1Runtime::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1246,6 +1471,156 @@ mod tests {
         assert_eq!(slow.raw_text, expected);
         assert!(slow.cut_kinds.len() < fast.cut_kinds.len());
         assert!(slow.longest_piece_secs <= SegmentCfg::SLOW_ENGINE.hard_secs + 0.5);
+    }
+
+    // ---- REL-07: decode timeout / cancel ----
+
+    #[test]
+    fn decode_timeout_scales_with_audio_length() {
+        // Short clips get the 30 s floor (covers a cold model load).
+        assert_eq!(decode_timeout(0), Duration::from_secs(30));
+        assert_eq!(decode_timeout(16_000 * 5), Duration::from_secs(30));
+        // 2 x audio + 10 s once that exceeds the floor.
+        assert_eq!(decode_timeout(16_000 * 30), Duration::from_secs(70));
+        assert_eq!(decode_timeout(16_000 * 60), Duration::from_secs(130));
+    }
+
+    #[test]
+    fn wait_reply_returns_immediately_on_a_reply() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok("hello".to_owned())).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            wait_reply(&rx, &cancel, Duration::from_secs(5)),
+            Wait::Reply(Ok("hello".to_owned()))
+        );
+    }
+
+    #[test]
+    fn wait_reply_times_out_without_a_reply() {
+        let (_tx, rx) = mpsc::channel::<Result<String, String>>();
+        let cancel = AtomicBool::new(false);
+        let t = Instant::now();
+        assert_eq!(
+            wait_reply(&rx, &cancel, Duration::from_millis(120)),
+            Wait::TimedOut
+        );
+        assert!(t.elapsed() >= Duration::from_millis(100));
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn wait_reply_stops_promptly_when_cancelled() {
+        let (_tx, rx) = mpsc::channel::<Result<String, String>>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        assert_eq!(
+            wait_reply(&rx, &cancel, Duration::from_secs(30)),
+            Wait::Cancelled
+        );
+        assert!(t.elapsed() < Duration::from_secs(2), "cancel must not wait for the timeout");
+    }
+
+    #[test]
+    fn wait_reply_reports_a_dropped_worker() {
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        drop(tx);
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            wait_reply(&rx, &cancel, Duration::from_secs(5)),
+            Wait::Disconnected
+        );
+    }
+
+    /// Stub worker: the first job sleeps 400 ms (so it hangs past the test's
+    /// 50 ms timeout), every later job answers right away.
+    fn slow_first_worker() -> (Transcriber, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let tr = Transcriber::with_worker(std::env::temp_dir(), move |rx, _| {
+            for job in rx {
+                if let EngineJob::Transcribe { reply, .. } = job {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    let _ = reply.send(Ok(format!("ok{n}")));
+                }
+            }
+        });
+        (tr, calls)
+    }
+
+    #[test]
+    fn timed_out_decode_errors_and_next_call_uses_a_fresh_worker() {
+        let (tr, calls) = slow_first_worker();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err = tr
+            .transcribe_with_timeout("m", vec![0.0; 16_000], &cancel, Duration::from_millis(50))
+            .expect_err("a hung decode must not block forever");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(err.contains("restarted"), "{err}");
+        // The worker was respawned, so the next take lands on a new thread
+        // instead of queueing behind the hung decode.
+        let out = tr
+            .transcribe_with_timeout("m", vec![0.0; 16_000], &cancel, Duration::from_secs(5))
+            .expect("fresh worker answers");
+        assert_eq!(out, "ok1");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cancelled_decode_returns_cancelled_and_discards_the_late_reply() {
+        let tr = Transcriber::with_worker(std::env::temp_dir(), |rx, _| {
+            for job in rx {
+                if let EngineJob::Transcribe { reply, .. } = job {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let _ = reply.send(Ok("late text".to_owned()));
+                }
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        let got = tr.transcribe_with_timeout(
+            "m",
+            vec![0.0; 16_000],
+            &cancel,
+            Duration::from_secs(5),
+        );
+        assert_eq!(got, Err(TRANSCRIBE_CANCELLED.to_owned()));
+        assert!(t.elapsed() < Duration::from_secs(1), "cancel must not wait for the decode");
+    }
+
+    #[test]
+    fn already_cancelled_token_never_reaches_the_worker() {
+        let (tr, calls) = slow_first_worker();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let got = tr.transcribe_with_timeout(
+            "m",
+            vec![0.0; 16_000],
+            &cancel,
+            Duration::from_secs(5),
+        );
+        assert_eq!(got, Err(TRANSCRIBE_CANCELLED.to_owned()));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "cancelled job must not be queued");
+    }
+
+    #[test]
+    fn cancelled_transcription_is_recognised_by_the_session() {
+        assert!(is_cancelled(TRANSCRIBE_CANCELLED));
+        assert!(is_cancelled("transcribe: transcription cancelled"));
+        assert!(!is_cancelled("transcription was empty"));
     }
 
     // ---- real model smoke test (group F, ignored) ----

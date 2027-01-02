@@ -20,12 +20,26 @@ versions are SemVer (`package.json` / `src-tauri/Cargo.toml` /
 
 ### Changed
 
+- The 20-minute session cap is now on by default (`session_cap`), and a
+  30-minute hard limit always applies: the take is finished and kept when the
+  capture buffer reaches its ceiling, so a long dictation can no longer grow
+  memory without bound.
+- Escape (and the overlay pill) now cancels a running transcription too, not
+  only a live recording; the result is discarded (no history, no paste).
+- A stuck Parakeet decode now times out and the transcriber thread is
+  restarted for the next take; a whisper-cli sidecar is killed on timeout or
+  cancel.
 - Whisper sidecar temp files are unique per take and segment and are deleted
   after each call (previously a shared `last_transcription` / `last_16k.wav`).
 - Cloud audio API uploads are built in memory instead of re-reading the WAV.
 
 ### Fixed
 
+- Stop no longer clones the whole capture buffer (peak memory on long takes
+  was ~2x the buffer), and the segmenter resamples outside the capture lock
+  so pause cuts no longer stall the microphone callback.
+- A failed hotkey-path transcription now shows a toast instead of failing
+  silently.
 - A long dictation no longer waits on one large decode that the local model
   could truncate or stall on. In a 2-minute test recording the whole-file
   decode cut words short ("dictat", "dept") that the segmented decode

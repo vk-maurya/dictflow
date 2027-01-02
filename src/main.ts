@@ -887,9 +887,26 @@ function paintStatusBits(): void {
           : `Idle — ${talkHold() ? `hold ${key}` : `press ${key}`} to talk`;
   }
   const mb = document.getElementById("mic-btn") as HTMLButtonElement | null;
-  if (mb) mb.classList.toggle("recording", status.recording);
+  if (mb) mb.classList.toggle("recording", status.recording || transcribing);
+  paintCancel();
   if (status.recording) startTimer();
   else stopTimer();
+}
+
+/** The Cancel (Esc) button is visible while recording or transcribing. */
+function paintCancel(): void {
+  const row = document.getElementById("cancel-row");
+  if (row) row.hidden = !(status?.recording || transcribing);
+}
+
+/** Escape = same cancel path as the Cancel button (take or transcription). */
+async function cancelTake(): Promise<void> {
+  if (!status?.recording && !transcribing) return;
+  const msg = await call<string>("cancel_dictation");
+  if (msg !== null) {
+    toast(msg.startsWith("cancelling") ? "Cancelling transcription…" : "Take discarded", "info");
+    await refreshStatus();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,12 +1070,12 @@ function viewDictate(): string {
       </div>
       <p class="hotkey-hint muted">Talk key <code>${talkHold() ? `hold ${talkKey()}` : talkKey()}</code> works from any app
       ${using}
-      • Esc cancels this take
+      • Esc cancels this take${transcribing ? " (or a running transcription)" : ""}
       • Paste last <code>${esc(settings?.paste_last_key ?? "Shift+Alt+Z")}</code>
       • Copy last <code>${esc(settings?.copy_last_key ?? "Shift+Alt+X")}</code>
       • Refine selection <code>${esc(refineKeyLabel(settings?.refine_selection_key))}</code></p>
       <div class="level-meter" id="level-meter" ${status?.recording ? "" : "hidden"}><div id="level-fill" style="width:${Math.round(Math.min(livePeak, 1) * 100)}%"></div></div>
-      ${status?.recording ? `<div class="row centered"><button class="danger-ghost small" id="cancel-rec">Cancel (Esc)</button></div>` : ""}
+      <div class="row centered" id="cancel-row" ${status?.recording || transcribing ? "" : "hidden"}><button class="danger-ghost small" id="cancel-rec">Cancel (Esc)</button></div>
       <div class="row centered">
         <button class="ghost small" id="file-btn">${ico("file")} Transcribe audio file (WAV)</button>
       </div>
@@ -1679,7 +1696,7 @@ function viewSettings(): string {
         <select id="set-copy-last">${copyOpts}</select></div>
       <div class="set-row"><div><b>Refine selection</b><div class="desc">Select text in any app, then press this shortcut. DictFlow rewrites it with the model from Models → Text cleanup and pastes over the selection. Default is ${isMac ? "Option+1" : "Alt+1"}.</div></div>
         <select id="set-refine">${refineOpts}</select></div>
-      <div class="set-row"><div><b>20-minute cap</b><div class="desc">Always warns at 19 minutes. Turn this on to auto-finish (keep) the take at 20, matching Wispr. Off = unlimited.</div></div>
+      <div class="set-row"><div><b>20-minute cap</b><div class="desc">Always warns at 19 minutes. On by default: auto-finish (keep) the take at 20, matching Wispr. Off: unlimited up to a 30-minute safety limit.</div></div>
         <input type="checkbox" id="set-cap" ${settings.session_cap ? "checked" : ""}></div>
       <div class="set-row"><div><b>Transcribe while you talk</b><div class="desc">Cuts long dictation at natural pauses and transcribes each piece in the background, so the text appears sooner after you stop. Nothing is skipped. Turn off to transcribe the whole take at once.</div></div>
         <input type="checkbox" id="set-segment" ${settings.segment_dictation !== false ? "checked" : ""}></div>
@@ -1847,12 +1864,8 @@ function bindView(): void {
   // Dictate
   (document.getElementById("mic-btn") as HTMLButtonElement | null)?.addEventListener("click", toggleRecord);
   (document.getElementById("cancel-rec") as HTMLButtonElement | null)?.addEventListener("click", async () => {
-    const msg = await call<string>("cancel_dictation");
-    if (msg !== null) {
-      toast("Take discarded", "info");
-      await refreshStatus();
-      if (view === "dictate") renderView();
-    }
+    await cancelTake();
+    if (view === "dictate") renderView();
   });
   (document.getElementById("copy-last") as HTMLButtonElement | null)?.addEventListener("click", () => {
     if (lastResult) copyText(lastResult);
@@ -2402,6 +2415,7 @@ async function boot(): Promise<void> {
   await listen<boolean>("dictflow://transcribing", (e) => {
     transcribing = e.payload;
     paintStatusBits();
+    if (view === "dictate") renderView();
   });
   await listen<boolean>("dictflow://refining", (e) => {
     refining = e.payload;
@@ -2442,8 +2456,14 @@ async function boot(): Promise<void> {
   await listen<string>("dictflow://cleanup-fallback", (e) => {
     toast(e.payload, "info");
   });
-  await listen("dictflow://session-warn", () => {
-    toast("19 minutes — still recording. Esc cancels, talk key finishes.", "info");
+  await listen<string | null>("dictflow://session-warn", (e) => {
+    const msg = typeof e.payload === "string" && e.payload
+      ? e.payload
+      : "19 minutes — still recording. Esc cancels, talk key finishes.";
+    toast(msg, "info");
+  });
+  await listen<{ message: string; error: boolean }>("dictflow://dictation-notice", (e) => {
+    toast(e.payload.message, e.payload.error ? "error" : "info");
   });
   await listen<{ from: string; to: string }>("dictflow://device-fallback", (e) => {
     const { from, to } = e.payload;

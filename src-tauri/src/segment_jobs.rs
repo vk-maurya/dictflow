@@ -316,6 +316,7 @@ impl SegmentSession {
     /// Scan the new part of the recording buffer and queue any finished
     /// segment. `all` is the whole device-rate buffer so far. Returns how many
     /// segments were queued.
+    #[cfg(test)]
     pub fn poll(&mut self, all: &[f32]) -> usize {
         if all.len() <= self.consumed {
             return 0;
@@ -323,8 +324,36 @@ impl SegmentSession {
         let new = &all[self.consumed..];
         self.consumed = all.len();
         let cuts = self.segmenter.feed(new);
-        for cut in &cuts {
-            let slice = &all[self.last_cut..cut.index];
+        self.enqueue_cuts(all, 0, &cuts)
+    }
+
+    /// First absolute sample index of the uncut audio, i.e. where the caller
+    /// must start its copy for [`poll_owned`](Self::poll_owned).
+    pub fn tail_start(&self) -> usize {
+        self.last_cut
+    }
+
+    /// Like [`poll`](Self::poll), but `window` is a caller-made copy of
+    /// `all[base..]` (base = [`tail_start`](Self::tail_start) taken before the
+    /// copy). The caller releases its samples lock right after copying, so
+    /// the resample + enqueue here never blocks the audio callback.
+    pub fn poll_owned(&mut self, base: usize, window: &[f32]) -> usize {
+        let end = base + window.len();
+        // `base` is a past `tail_start` (the cut only moved forward since), so
+        // `consumed >= base` and `last_cut >= base` hold.
+        debug_assert!(base <= self.consumed && base <= self.last_cut);
+        if end <= self.consumed || base > self.consumed.min(self.last_cut) {
+            return 0;
+        }
+        let new = &window[self.consumed - base..];
+        self.consumed = end;
+        let cuts = self.segmenter.feed(new);
+        self.enqueue_cuts(window, base, &cuts)
+    }
+
+    fn enqueue_cuts(&mut self, buffer: &[f32], base: usize, cuts: &[Cut]) -> usize {
+        for cut in cuts {
+            let slice = &buffer[self.last_cut - base..cut.index - base];
             let samples = text::resample_linear(slice, self.rate, SEGMENT_RATE);
             let stt = self.stt.clone();
             let worker = self.worker.get_or_insert_with(|| SegmentWorker::spawn(stt));
@@ -736,6 +765,47 @@ mod tests {
         session.cancel();
         std::thread::sleep(Duration::from_millis(600));
         assert!(calls.load(Ordering::SeqCst) <= 1);
+    }
+
+    #[test]
+    fn poll_owned_matches_poll_when_the_cut_falls_inside_the_window() {
+        let rate = 16_000u32;
+        let sig = live_signal(rate);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let direct = SegmentSession::new(
+            rate,
+            SegmentCfg::PARAKEET,
+            Box::new(EnergyPauseSource::new()),
+            "energy",
+            record_len_stt(log.clone()),
+        );
+        let owned = SegmentSession::new(
+            rate,
+            SegmentCfg::PARAKEET,
+            Box::new(EnergyPauseSource::new()),
+            "energy",
+            record_len_stt(log.clone()),
+        );
+        let mut direct = direct;
+        let mut owned = owned;
+        // Feed the same growing buffer, but through poll_owned: copy from
+        // tail_start (under the "lock") and poll the copy after releasing it.
+        let step = rate as usize / 5;
+        let mut end = 0;
+        let mut queued_direct = 0;
+        let mut queued_owned = 0;
+        while end < sig.len() {
+            end = (end + step).min(sig.len());
+            queued_direct += direct.poll(&sig[..end]);
+            let base = owned.tail_start();
+            let window = sig[base..end].to_vec();
+            queued_owned += owned.poll_owned(base, &window);
+        }
+        assert!(queued_owned >= 2, "expected several cuts, got {queued_owned}");
+        assert_eq!(queued_direct, queued_owned);
+        assert_eq!(direct.cut_count(), owned.cut_count());
+        let _ = direct.finish(&sig);
+        let _ = owned.finish(&sig);
     }
 
     #[test]
