@@ -217,7 +217,7 @@ jobs:
               "Bash(gh pr review ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --request-changes --body-file -)" \
               "Bash(gh pr view ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --json title,body,commits)" \
             --output-format text \
-            --max-turns 40
+            --max-turns 80
 
       - name: Gate merge on blockers
         if: always()
