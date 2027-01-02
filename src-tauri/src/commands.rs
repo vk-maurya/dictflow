@@ -104,10 +104,14 @@ pub(crate) fn select_model(
 ) -> Result<String, String> {
     let entry = models::find(&id).ok_or_else(|| format!("unknown model: {id}"))?;
     let mut s = state.lock().unwrap();
+    let previous = s.settings.clone();
     s.settings.model_id = id.clone();
     // Catalog "Use" means this local model — leave the online API.
     s.settings.audio_backend = "local".to_owned();
-    s.save_settings();
+    if let Err(e) = s.save_settings() {
+        s.settings = previous;
+        return Err(e);
+    }
     // Warm up Parakeet in the background so the first dictation doesn't pay
     // the model-load cost (mirrors SpeakType's warmUp).
     if entry.engine == EngineKind::Parakeet && entry.is_downloaded(&s.data_dir) {
@@ -430,8 +434,12 @@ pub(crate) fn delete_text_model(state: State<'_, Mutex<AppState>>) -> Result<Str
             return Err("wait for the current dictation to finish".to_owned());
         }
         if s.settings.llm_backend == "s1_mini" {
+            let previous = s.settings.clone();
             s.settings.llm_enabled = false;
-            s.save_settings();
+            if let Err(e) = s.save_settings() {
+                s.settings = previous;
+                return Err(e);
+            }
         }
         (
             s.s1_runtime.clone(),
@@ -569,13 +577,17 @@ pub(crate) fn cancel_download(
 
 /// Best-effort removal of a history item's audio file (SpeakType deletes the
 /// backing audio on item delete / clear-all so recordings don't leak on disk).
-pub(crate) fn remove_audio_file(audio_path: &Option<String>) {
-    if let Some(p) = audio_path {
-        let path = Path::new(p);
-        if path.is_file() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+/// Only files inside the data dir's `recordings` folder are ever deleted.
+pub(crate) fn remove_audio_file(data_dir: &Path, audio_path: &Option<String>) {
+    crate::state::remove_recording_file(audio_path, &data_dir.join("recordings"));
+}
+
+/// Drain user-facing notices raised outside a command's return value
+/// (startup recovery, hotkey-path failures). The main webview toasts each one.
+#[tauri::command]
+pub(crate) fn take_notices(state: State<'_, Mutex<AppState>>) -> Vec<String> {
+    let mut s = state.lock().unwrap();
+    std::mem::take(&mut s.pending_notices)
 }
 
 #[tauri::command]
@@ -597,20 +609,34 @@ pub(crate) fn delete_history_item(
     if index >= s.history.len() {
         return Err("history item not found".to_owned());
     }
-    let item = s.history.remove(index);
-    remove_audio_file(&item.audio_path);
-    s.save_history();
+    let mut next = s.history.clone();
+    let item = next.remove(index);
+    let data_dir = s.data_dir.clone();
+    // Save first: if the disk is full the item stays in memory and its
+    // recording is kept, so history.json and the recordings stay consistent.
+    let bytes = serde_json::to_vec_pretty(&next)
+        .map_err(|e| format!("Could not save history: {e}"))?;
+    crate::persist::write_atomic(&data_dir.join("history.json"), &bytes)
+        .map_err(|e| format!("Could not save history: {e}"))?;
+    s.history = next;
+    remove_audio_file(&data_dir, &item.audio_path);
     Ok(())
 }
 
 #[tauri::command]
-pub(crate) fn clear_history(state: State<'_, Mutex<AppState>>) {
+pub(crate) fn clear_history(state: State<'_, Mutex<AppState>>) -> Result<String, String> {
     let mut s = state.lock().unwrap();
-    for item in &s.history {
-        remove_audio_file(&item.audio_path);
+    let bytes = serde_json::to_vec_pretty(&Vec::<HistoryItem>::new())
+        .map_err(|e| format!("Could not save history: {e}"))?;
+    // Only delete recordings once the empty list is safely on disk; a failed
+    // save keeps the history (and its audio) intact.
+    crate::persist::write_atomic(&s.data_dir.join("history.json"), &bytes)
+        .map_err(|e| format!("Could not save history: {e}"))?;
+    let dropped = std::mem::take(&mut s.history);
+    for item in &dropped {
+        remove_audio_file(&s.data_dir, &item.audio_path);
     }
-    s.history.clear();
-    s.save_history();
+    Ok(format!("cleared {} history items", dropped.len()))
 }
 
 /// Read a recording back for in-app playback. Takes only a file *name* and
@@ -633,8 +659,13 @@ pub(crate) fn read_audio_file(
 
 #[tauri::command]
 pub(crate) fn get_dictionary(state: State<'_, Mutex<AppState>>) -> Vec<text::DictionaryEntry> {
-    let s = state.lock().unwrap();
-    let mut entries = text::load_dictionary(&s.data_dir);
+    let mut s = state.lock().unwrap();
+    let mut notices = Vec::new();
+    let mut entries = text::load_dictionary_with_notices(&s.data_dir, &mut notices);
+    for notice in notices {
+        log::warn!("dictionary: {notice}");
+        s.pending_notices.push(notice);
+    }
     text::sort_dictionary(&mut entries);
     entries
 }
@@ -1031,7 +1062,9 @@ pub(crate) fn get_settings(state: State<'_, Mutex<AppState>>) -> Settings {
     {
         s.settings.llm_backend = backend;
         s.settings.llm_api_base = base;
-        s.save_settings();
+        if let Err(e) = s.save_settings() {
+            log::warn!("settings migration not saved: {e}");
+        }
     }
     s.settings.clone()
 }
@@ -1125,8 +1158,11 @@ pub(crate) fn set_settings(
         && models::find(&settings.model_id)
             .is_some_and(|m| m.engine == EngineKind::Parakeet && m.is_downloaded(&s.data_dir));
     let warm_id = settings.model_id.clone();
-    s.settings = settings.clone();
-    s.save_settings();
+    let previous = std::mem::replace(&mut s.settings, settings.clone());
+    if let Err(e) = s.save_settings() {
+        s.settings = previous;
+        return Err(e);
+    }
     if warm {
         s.transcriber.preload(&warm_id);
     }
@@ -1213,6 +1249,7 @@ pub(crate) fn set_overlay_pose(
         overlay::DockEdge::parse(&edge).ok_or_else(|| format!("unknown overlay edge: {edge}"))?
     };
     let mut s = state.lock().unwrap();
+    let previous = s.settings.clone();
     s.settings.overlay_edge = parsed.as_str().to_owned();
     s.settings.overlay_offset = offset;
     s.settings.overlay_free = free;
@@ -1222,7 +1259,10 @@ pub(crate) fn set_overlay_pose(
         s.settings.overlay_screen_w = screen_w;
         s.settings.overlay_screen_h = screen_h;
     }
-    s.save_settings();
+    if let Err(e) = s.save_settings() {
+        s.settings = previous;
+        return Err(e);
+    }
     let out = s.settings.clone();
     drop(s);
     apply_overlay_visibility(&app);
@@ -1301,8 +1341,12 @@ pub(crate) fn delete_model(
         std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
     }
     if s.settings.model_id == id {
+        let previous = s.settings.clone();
         s.settings.model_id = models::default_model_id();
-        s.save_settings();
+        if let Err(e) = s.save_settings() {
+            s.settings = previous;
+            return Err(e);
+        }
     }
     Ok(format!("deleted {}", entry.name))
 }

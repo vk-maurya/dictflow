@@ -32,6 +32,7 @@ mod onboarding;
 mod overlay;
 mod paste;
 mod perm;
+mod persist;
 mod polish;
 mod prompts;
 mod refine;
@@ -127,7 +128,10 @@ pub fn run() {
                             let state: State<'_, Mutex<AppState>> = app.state();
                             match crate::dictation::toggle_recording(app.clone(), state).await {
                                 Ok(msg) => log::info!("dictation: {msg}"),
-                                Err(e) => log::error!("dictation error: {e}"),
+                                Err(e) => {
+                                    log::error!("dictation error: {e}");
+                                    crate::dictation::emit_error_toast(&app, &e);
+                                }
                             }
                         });
                         return;
@@ -203,11 +207,24 @@ pub fn run() {
                 transcriber,
                 s1_runtime: crate::s1_runtime::S1Runtime::new(),
                 paste_target: None,
+                pending_notices: Vec::new(),
             };
             st.load_settings();
             st.load_history();
             st.stats = crate::stats::UsageStats::load(&st.data_dir);
             st.seed_stats_from_history();
+            // Surface any recovered/undamaged-but-unreadable store at startup.
+            {
+                let mut dict_notices = Vec::new();
+                let _ = crate::text::load_dictionary_with_notices(&st.data_dir, &mut dict_notices);
+                for notice in dict_notices {
+                    log::warn!("dictionary: {notice}");
+                    st.pending_notices.push(notice);
+                }
+            }
+            for notice in &st.pending_notices {
+                log::warn!("startup notice: {notice}");
+            }
             // Warm up the selected Parakeet model in the background so the
             // first dictation doesn't pay the model-load cost.
             if let Some(entry) = models::find(&st.settings.model_id) {
@@ -269,7 +286,10 @@ pub fn run() {
                                         let st: State<'_, Mutex<AppState>> = hk_app.state();
                                         match crate::dictation::stop_transcribe(&hk_app, st).await {
                                             Ok(msg) => log::info!("dictation: {msg}"),
-                                            Err(e) => log::error!("dictation error: {e}"),
+                                            Err(e) => {
+                                                log::error!("dictation error: {e}");
+                                                crate::dictation::emit_error_toast(&hk_app, &e);
+                                            }
                                         }
                                     } else {
                                         start_hotkey_recording(&hk_app);
@@ -283,7 +303,10 @@ pub fn run() {
                                             Ok(msg) => {
                                                 log::info!("dictation (double-tap stop): {msg}")
                                             }
-                                            Err(e) => log::error!("dictation error: {e}"),
+                                            Err(e) => {
+                                                log::error!("dictation error: {e}");
+                                                crate::dictation::emit_error_toast(&hk_app, &e);
+                                            }
                                         }
                                         last_tap_end = None;
                                     } else {
@@ -324,7 +347,10 @@ pub fn run() {
                                         let st: State<'_, Mutex<AppState>> = hk_app.state();
                                         match crate::dictation::stop_transcribe(&hk_app, st).await {
                                             Ok(msg) => log::info!("dictation: {msg}"),
-                                            Err(e) => log::error!("dictation error: {e}"),
+                                            Err(e) => {
+                                                log::error!("dictation error: {e}");
+                                                crate::dictation::emit_error_toast(&hk_app, &e);
+                                            }
                                         }
                                     }
                                 }
@@ -397,6 +423,7 @@ pub fn run() {
             get_stats,
             delete_history_item,
             clear_history,
+            take_notices,
             get_dictionary,
             add_dictionary_entry,
             set_dictionary_enabled,

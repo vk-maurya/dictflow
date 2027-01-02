@@ -354,13 +354,29 @@ pub(crate) fn finish_recording(state: &mut AppState) -> anyhow::Result<FinishedT
     // Each recording gets its own file so History items can play back their
     // audio (SpeakType keeps audioFileURL per item; files die with the item).
     let dir = state.data_dir.join("recordings");
-    std::fs::create_dir_all(&dir).context("create recordings dir")?;
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        anyhow::bail!(
+            "Could not create the recordings folder ({e}) — the take was NOT saved. \
+             Check that the disk is not full and try again."
+        );
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let wav_path = dir.join(format!("rec-{stamp}.wav"));
-    text::write_wav_mono_16k(&wav_path, &samples, rec.sample_rate)?;
+    // Write to `.part` first, then rename: a disk-full or crash mid-write must
+    // never leave a truncated WAV that looks like a complete recording.
+    let part_path = dir.join(format!("rec-{stamp}.wav.part"));
+    let saved = text::write_wav_mono_16k(&part_path, &samples, rec.sample_rate)
+        .and_then(|()| std::fs::rename(&part_path, &wav_path).map_err(anyhow::Error::from));
+    if let Err(e) = saved {
+        let _ = std::fs::remove_file(&part_path);
+        anyhow::bail!(
+            "Could not save the recording to disk ({e:#}) — this take was NOT saved and \
+             was NOT transcribed. Free up disk space and try again."
+        );
+    }
     let segments = session.and_then(|s| s.finish(&samples));
     Ok(FinishedTake {
         wav_path,

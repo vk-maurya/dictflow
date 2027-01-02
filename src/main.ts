@@ -725,6 +725,18 @@ async function refreshSettings(): Promise<void> {
   }
 }
 
+// Notices raised outside an invoke's return value (startup recovery from a
+// damaged file, hotkey/tray failures). Shown once, and never silently dropped.
+async function drainNotices(): Promise<void> {
+  if (mockEnabled()) return;
+  try {
+    const notices = await invoke<string[]>("take_notices");
+    for (const n of notices) toast(n, n.includes("restored") ? "info" : "error");
+  } catch {
+    /* older backend without take_notices */
+  }
+}
+
 async function refreshProvider(): Promise<void> {
   const p = await call<ProviderStatus>("get_provider_status");
   if (p) provider = p;
@@ -2133,9 +2145,9 @@ function bindView(): void {
     renderHistoryList();
   });
   (document.getElementById("hist-clear") as HTMLButtonElement | null)?.addEventListener("click", async () => {
-    await call("clear_history");
+    const msg = await call<string>("clear_history");
     await refreshHistory();
-    toast("History cleared — Insights totals kept", "success");
+    if (msg !== null) toast("History cleared — Insights totals kept", "success");
   });
   document.querySelectorAll("[data-copy-hist]").forEach((b) =>
     (b as HTMLButtonElement).onclick = () => {
@@ -2457,7 +2469,11 @@ async function boot(): Promise<void> {
     if (view === "setup" || view === "onboard" || view === "settings") renderView();
   });
 
-  setInterval(refreshStatus, 2000);
+  await drainNotices();
+  setInterval(() => {
+    refreshStatus();
+    drainNotices();
+  }, 2000);
 }
 
 boot();

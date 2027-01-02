@@ -138,7 +138,10 @@ pub(crate) fn spawn_record_ticker(app: tauri::AppHandle) {
                     let st: State<'_, Mutex<AppState>> = app.state();
                     match stop_transcribe(&app, st).await {
                         Ok(msg) => log::info!("session cap: {msg}"),
-                        Err(e) => log::error!("session cap stop failed: {e}"),
+                        Err(e) => {
+                            log::error!("session cap stop failed: {e}");
+                            emit_error_toast(&app, &e);
+                        }
                     }
                     break;
                 }
@@ -418,9 +421,9 @@ pub(crate) async fn stop_transcribe(
         return Ok("nothing to paste after cleanup".to_owned());
     }
 
-    let (auto_paste, saved_target) = {
+    let (auto_paste, saved_target, save_error) = {
         let mut s = state.lock().unwrap();
-        s.push_history(NewHistory {
+        let save_error = s.push_history(NewHistory {
             text: result.text,
             raw_text: result.raw_text,
             duration_secs,
@@ -429,8 +432,14 @@ pub(crate) async fn stop_transcribe(
             dict_hits: result.dict_hits,
             cleanup,
         });
-        (s.settings.auto_paste, s.paste_target)
+        (s.settings.auto_paste, s.paste_target, save_error.err())
     };
+    if let Some(err) = save_error {
+        // The transcript still pastes, but it is not on disk: say so loudly.
+        let note = format!("{err} — this dictation is not saved to History and will be lost on restart.");
+        log::error!("{note}");
+        let _ = app.emit(crate::events::REFINE_NOTICE, save_error_notice(&note));
+    }
     let _ = app.emit(crate::events::HISTORY_UPDATED, ());
     let _ = app.emit(crate::events::COMMITTED, committed(text.clone()));
 
@@ -448,6 +457,18 @@ pub(crate) async fn stop_transcribe(
             truncate(&text, 160)
         )),
     }
+}
+
+/// Payload for `dictflow://refine-notice` (`{ message, error }`), the toast
+/// channel the main window already listens on.
+fn save_error_notice(message: &str) -> serde_json::Value {
+    serde_json::json!({ "message": message, "error": true })
+}
+
+/// Show a toast in the main window for failures that happen off the
+/// invoke-return path (talk-key dictation, session cap, background stop).
+pub(crate) fn emit_error_toast(app: &tauri::AppHandle, message: &str) {
+    let _ = app.emit("dictflow://refine-notice", save_error_notice(message));
 }
 
 /// Transcribe an audio file on disk (WAV for now — the loader reads PCM WAV;
@@ -510,7 +531,7 @@ pub(crate) async fn transcribe_file(
         let mut s = state.lock().unwrap();
         let model = active_speech_id(&s.settings);
         let cleanup = s.settings.cleanup.clone();
-        s.push_history(NewHistory {
+        if let Err(err) = s.push_history(NewHistory {
             text: result.text.clone(),
             raw_text: result.raw_text,
             duration_secs: result.duration_secs,
@@ -518,7 +539,14 @@ pub(crate) async fn transcribe_file(
             audio_path: Some(owned.display().to_string()),
             dict_hits: result.dict_hits,
             cleanup,
-        });
+        }) {
+            // Surface as an error to the UI; include the transcript so it is
+            // not lost even though history.json could not be written.
+            return Err(format!(
+                "{err} — the transcription was not saved to History. Transcript: {}",
+                result.text
+            ));
+        }
     }
     let _ = app.emit(crate::events::HISTORY_UPDATED, ());
     let _ = app.emit(crate::events::COMMITTED, committed(result.text.clone()));
@@ -542,7 +570,8 @@ mod tests {
             audio_path: None,
             dict_hits: 0,
             cleanup: "full".into(),
-        });
+        })
+        .unwrap();
         assert_eq!(s.stats.lifetime_dictations, 1);
         assert_eq!(s.history.len(), 1);
         assert!(cancel_recording(&mut s).is_err());
@@ -644,6 +673,31 @@ mod tests {
         let (wav, _) = stop_and_save_wav(&mut s).expect("stop");
         assert!(wav.exists());
         assert!(s.active.is_none());
+        let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    #[test]
+    fn finish_recording_reports_a_wav_write_failure() {
+        let mut s = test_state();
+        // A regular file where the recordings dir should be makes the WAV save
+        // fail — the user gets an explicit "not saved" error, not a silent loss.
+        std::fs::create_dir_all(&s.data_dir).unwrap();
+        std::fs::write(s.data_dir.join("recordings"), b"blocked").unwrap();
+        s.recording = true;
+        s.active = Some(recording_with_session(talk_pause_talk()));
+        let err = match finish_recording(&mut s) {
+            Ok(_) => panic!("write must fail when recordings/ is a file"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("NOT saved"), "error must say the take was lost: {err}");
+        assert!(s.active.is_none());
+        assert!(!s.recording);
+        // No partial file left behind next to the blockers.
+        assert!(std::fs::read_dir(&s.data_dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".part")));
         let _ = std::fs::remove_dir_all(&s.data_dir);
     }
 

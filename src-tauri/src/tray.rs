@@ -234,7 +234,13 @@ fn spawn_tray_toggle(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let state: tauri::State<'_, Mutex<AppState>> = app.state();
-        let _ = toggle_recording(app.clone(), state).await;
+        match toggle_recording(app.clone(), state).await {
+            Ok(msg) => log::info!("dictation: {msg}"),
+            Err(e) => {
+                log::error!("dictation error: {e}");
+                crate::dictation::emit_error_toast(&app, &e);
+            }
+        }
     });
 }
 
