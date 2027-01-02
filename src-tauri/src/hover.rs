@@ -158,7 +158,7 @@ fn tick(app: &tauri::AppHandle, counter: &mut u32) {
         // macOS/Linux: hover-driven pass-through (no window-region support).
         let latch = PRESS_LATCH.load(Ordering::Relaxed);
         let ignore = !latch && !hovering(&win);
-        let force = *counter % RESYNC_EVERY == 0;
+        let force = (*counter).is_multiple_of(RESYNC_EVERY);
         apply_ignore(&win, ignore, force);
     }
     *counter = counter.wrapping_add(1);
