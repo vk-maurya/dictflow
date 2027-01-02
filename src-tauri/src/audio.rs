@@ -101,6 +101,37 @@ pub(crate) fn open_input_named(name: &str) -> anyhow::Result<cpal::Device> {
     host.default_input_device().context(hint)
 }
 
+/// Downmix interleaved multi-channel samples to mono by averaging every frame
+/// of `channels` samples.
+///
+/// The output holds one sample per input frame (`len / channels`), so the
+/// frame count and timing at the device sample rate are preserved. A trailing
+/// partial frame, if the callback ever delivers one, is dropped. `channels <= 1`
+/// is an identity copy (the mono fast path).
+fn downmix_interleaved<I>(samples: I, channels: usize) -> Vec<f32>
+where
+    I: IntoIterator<Item = f32>,
+{
+    let iter = samples.into_iter();
+    if channels <= 1 {
+        return iter.collect();
+    }
+    let (lower, _) = iter.size_hint();
+    let mut out = Vec::with_capacity(lower / channels);
+    let mut sum = 0.0f32;
+    let mut filled = 0usize;
+    for sample in iter {
+        sum += sample;
+        filled += 1;
+        if filled == channels {
+            out.push(sum / channels as f32);
+            sum = 0.0;
+            filled = 0;
+        }
+    }
+    out
+}
+
 fn run_capture(
     ready_tx: mpsc::Sender<Result<u32, String>>,
     samples: Arc<Mutex<Vec<f32>>>,
@@ -115,6 +146,11 @@ fn run_capture(
         let supported = device
             .default_input_config()
             .context("no default input config")?;
+        // The default device config keeps the device's channel count (WASAPI
+        // shared mode is commonly stereo float 48 kHz even for a mono mic).
+        // The buffer, WAV writer and segmenter are all mono, so each callback
+        // averages every interleaved frame down to one mono sample.
+        let channels = supported.channels() as usize;
 
         let writer = samples.clone();
         let stream = match supported.sample_format() {
@@ -124,7 +160,12 @@ fn run_capture(
                 device.build_input_stream(
                     &config,
                     move |data: &[f32], _| {
-                        writer.lock().unwrap().extend_from_slice(data);
+                        let mut lock = writer.lock().unwrap();
+                        if channels <= 1 {
+                            lock.extend_from_slice(data);
+                        } else {
+                            lock.extend(downmix_interleaved(data.iter().copied(), channels));
+                        }
                     },
                     {
                         let flag = flag.clone();
@@ -143,7 +184,12 @@ fn run_capture(
                     &config,
                     move |data: &[i16], _| {
                         let mut lock = writer.lock().unwrap();
-                        lock.extend(data.iter().map(|s| *s as f32 / i16::MAX as f32));
+                        let to_f32 = |s: &i16| *s as f32 / i16::MAX as f32;
+                        if channels <= 1 {
+                            lock.extend(data.iter().map(to_f32));
+                        } else {
+                            lock.extend(downmix_interleaved(data.iter().map(to_f32), channels));
+                        }
                     },
                     move |err| {
                         log::warn!("audio stream error: {err}");
@@ -159,10 +205,12 @@ fn run_capture(
                     &config,
                     move |data: &[u16], _| {
                         let mut lock = writer.lock().unwrap();
-                        lock.extend(
-                            data.iter()
-                                .map(|s| (*s as f32 / u16::MAX as f32) * 2.0 - 1.0),
-                        );
+                        let to_f32 = |s: &u16| (*s as f32 / u16::MAX as f32) * 2.0 - 1.0;
+                        if channels <= 1 {
+                            lock.extend(data.iter().map(to_f32));
+                        } else {
+                            lock.extend(downmix_interleaved(data.iter().map(to_f32), channels));
+                        }
                     },
                     move |err| {
                         log::warn!("audio stream error: {err}");
@@ -423,4 +471,93 @@ pub(crate) async fn test_microphone(state: State<'_, Mutex<AppState>>) -> Result
         channels,
         callbacks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downmix_one_channel_is_identity() {
+        let mono = [0.25f32, -0.5, 0.75, 0.0];
+        let out = downmix_interleaved(mono.iter().copied(), 1);
+        assert_eq!(out, mono);
+    }
+
+    #[test]
+    fn downmix_stereo_f32_averages_frames() {
+        // Two frames of [L, R] interleaved.
+        let stereo = [0.8f32, 0.4, -0.6, -0.2];
+        let out = downmix_interleaved(stereo.iter().copied(), 2);
+        assert_eq!(out.len(), 2, "one mono sample per input frame");
+        assert!((out[0] - 0.6).abs() < 1e-6);
+        assert!((out[1] - (-0.4)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn downmix_four_channel_averages_frame() {
+        // Three frames of [FL, FR, BL, BR]; timing/frame count preserved.
+        let quad = [
+            1.0f32, 0.0, 0.0, 0.0, // frame 0 → 0.25
+            0.5, 0.5, 0.5, 0.5, // frame 1 → 0.5
+            -1.0, -1.0, -1.0, -1.0, // frame 2 → -1.0
+        ];
+        let out = downmix_interleaved(quad.iter().copied(), 4);
+        assert_eq!(out.len(), 3);
+        assert!((out[0] - 0.25).abs() < 1e-6);
+        assert!((out[1] - 0.5).abs() < 1e-6);
+        assert!((out[2] - (-1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn downmix_i16_stereo_after_scaling() {
+        // Same scaling the I16 capture callback uses.
+        let stereo: [i16; 4] = [i16::MAX, 0, i16::MIN, i16::MIN];
+        let scaled = stereo
+            .iter()
+            .map(|s| *s as f32 / i16::MAX as f32)
+            .collect::<Vec<f32>>();
+        let out = downmix_interleaved(scaled.iter().copied(), 2);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 1e-4, "L=+full, R=0 → +0.5");
+        assert!((out[1] - (-1.0)).abs() < 1e-4, "L=R=full-negative → -1.0");
+    }
+
+    #[test]
+    fn downmix_drops_trailing_partial_frame() {
+        let stereo = [0.2f32, 0.4, 0.6]; // one full frame + one stray sample
+        let out = downmix_interleaved(stereo.iter().copied(), 2);
+        assert_eq!(out.len(), 1);
+        assert!((out[0] - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn downmixed_stereo_writes_mono_wav_at_device_rate() {
+        // Simulate a 48 kHz stereo input: 4800 frames → 0.1 s of mono at 48 kHz
+        // should write a 1-channel WAV that reads back as 1600 samples at 16 kHz.
+        let frames = 4_800;
+        let stereo: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let s = (i as f32 * 0.05).sin() * 0.5;
+                [s, s] // identical L/R → average equals the original mono signal
+            })
+            .collect();
+        let mono = downmix_interleaved(stereo.iter().copied(), 2);
+        assert_eq!(mono.len(), frames);
+
+        let path = std::env::temp_dir().join(format!(
+            "dictflow-downmix-test-{}.wav",
+            std::process::id()
+        ));
+        text::write_wav_mono_16k(&path, &mono, 48_000).unwrap();
+        let reader = hound::WavReader::open(&path).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.channels, 1);
+        assert_eq!(spec.sample_rate, 48_000);
+        assert_eq!(reader.len() as usize, frames);
+
+        let back = text::load_wav_mono_16k(&path).unwrap();
+        assert_eq!(back.len(), 1_600);
+        let _ = std::fs::remove_file(&path);
+    }
 }
