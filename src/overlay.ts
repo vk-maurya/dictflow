@@ -59,7 +59,8 @@ function setPhase(next: Phase): void {
   const status = document.getElementById("status");
   if (status) {
     if (next === "refining") status.textContent = "Refining...";
-    else if (next === "transcribing") status.textContent = "Transcribing...";
+    else if (next === "transcribing") status.textContent = "Transcribing... (Esc cancels)";
+    else status.textContent = "";
   }
   if (next === "recording") {
     bins.fill(0);
@@ -199,7 +200,19 @@ function tick(): void {
 }
 
 async function toggleFromOverlay(): Promise<void> {
-  if (phase === "transcribing" || phase === "refining" || toggling) return;
+  if (phase === "refining" || toggling) return;
+  // Clicking the pill while transcribing cancels that transcription (same as Esc).
+  if (phase === "transcribing") {
+    toggling = true;
+    try {
+      await invoke("cancel_dictation");
+    } catch {
+      /* status poll reconciles */
+    } finally {
+      toggling = false;
+    }
+    return;
+  }
   toggling = true;
   try {
     await invoke("toggle_recording");

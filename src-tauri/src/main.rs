@@ -325,14 +325,22 @@ pub fn run() {
                             }
                         }
                         crate::hotkey::TalkEdge::Escape => {
-                            let recording = {
+                            let (recording, transcribing) = {
                                 let s: State<'_, Mutex<AppState>> = hk_app.state();
-                                let rec = s.lock().unwrap().recording;
-                                rec
+                                let guard = s.lock().unwrap();
+                                (guard.recording, guard.transcribing)
                             };
                             if recording {
                                 let state = hk_app.state::<Mutex<AppState>>();
                                 crate::dictation::cancel_take(&hk_app, state.inner(), "Esc");
+                            } else if transcribing {
+                                // Cancel a transcription already in flight: the
+                                // result is discarded when the decode returns.
+                                let st: State<'_, Mutex<AppState>> = hk_app.state();
+                                match crate::dictation::cancel_dictation(hk_app.clone(), st) {
+                                    Ok(msg) => log::info!("transcription cancel (Esc): {msg}"),
+                                    Err(e) => log::error!("transcription cancel failed: {e}"),
+                                }
                             }
                         }
                     }

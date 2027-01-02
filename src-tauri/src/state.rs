@@ -26,6 +26,9 @@ pub(crate) struct ActiveRecording {
     pub done: Arc<AtomicBool>,
     pub started_at: std::time::Instant,
     pub stream_error: Arc<AtomicBool>,
+    /// Set by capture once the hard memory ceiling is reached (test takes do
+    /// not need a ticker, so the ticker is optional).
+    pub limit_reached: Option<Arc<AtomicBool>>,
     /// Pause segmentation + background transcription for this take. Installed
     /// by the segmenter task shortly after recording starts, so short takes
     /// (and mic tests) never pay for it. `None` means the whole-WAV path.
@@ -35,6 +38,9 @@ pub(crate) struct ActiveRecording {
 pub(crate) struct AppState {
     pub recording: bool,
     pub transcribing: bool,
+    /// Cancel token of the transcription in progress, if any. Set by
+    /// `cancel_dictation`; the transcription task discards its result when set.
+    pub transcribe_cancel: Option<Arc<AtomicBool>>,
     /// True while the current recording was started by the talk key (a key
     /// release must not stop a UI/mic-button-started recording in hold mode).
     pub hotkey_owned: bool,
@@ -64,6 +70,7 @@ impl AppState {
         Self {
             recording: false,
             transcribing: false,
+            transcribe_cancel: None,
             hotkey_owned: false,
             active: None,
             settings: Settings::default(),
@@ -234,6 +241,7 @@ pub(crate) fn test_state() -> AppState {
     AppState {
         recording: false,
         transcribing: false,
+        transcribe_cancel: None,
         hotkey_owned: false,
         active: None,
         settings: Settings::default(),

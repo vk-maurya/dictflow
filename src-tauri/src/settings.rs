@@ -104,8 +104,9 @@ pub(crate) struct Settings {
     /// Missing field on old settings.json → already onboarded. Fresh Default → false.
     #[serde(default = "default_true")]
     pub onboarded: bool,
-    /// Hard-stop the take at 20 minutes. Default off (warn only at 19).
-    #[serde(default)]
+    /// Hard-stop the take at 20 minutes. Default on (a 30-minute hard cap
+    /// applies regardless; see `session.rs`).
+    #[serde(default = "default_true")]
     pub session_cap: bool,
     /// Cut the take at natural pauses and transcribe each piece while you keep
     /// talking, so a long dictation does not wait on one big decode.
@@ -213,7 +214,7 @@ impl Default for Settings {
             copy_last_key: shortcuts::default_copy_last(),
             refine_selection_key: shortcuts::default_refine_selection(),
             onboarded: false,
-            session_cap: false,
+            session_cap: true,
             segment_dictation: true,
             audio_backend: default_audio_backend(),
             audio_api_base: String::new(),
@@ -384,7 +385,7 @@ mod tests {
         assert_eq!(Settings::default().paste_last_key, "Shift+Alt+Z");
         assert_eq!(Settings::default().copy_last_key, "Shift+Alt+X");
         assert_eq!(Settings::default().refine_selection_key, "Alt+1");
-        assert!(!Settings::default().session_cap);
+        assert!(Settings::default().session_cap, "20-minute cap defaults on");
         assert!(Settings::default().overlay_enabled);
         assert_eq!(Settings::default().hotkey_key, default_talk_key());
     }
@@ -461,6 +462,23 @@ mod tests {
         assert!(legacy.segment_dictation);
         let round: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!round.segment_dictation);
+    }
+
+    #[test]
+    fn session_cap_defaults_on_and_respects_explicit_off() {
+        assert!(Settings::default().session_cap);
+        let with = |flag: bool| {
+            let mut v = serde_json::to_value(Settings::default()).unwrap();
+            v["session_cap"] = serde_json::Value::Bool(flag);
+            serde_json::from_value::<Settings>(v).expect("settings with explicit flag")
+        };
+        assert!(!with(false).session_cap);
+        assert!(with(true).session_cap);
+        // A file written before the field existed loads as on.
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("session_cap");
+        let legacy: Settings = serde_json::from_value(v).unwrap();
+        assert!(legacy.session_cap);
     }
 
     #[test]

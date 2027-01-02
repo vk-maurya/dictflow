@@ -600,13 +600,19 @@ unsafe extern "C" fn on_event(
 
     let flags = CGEventGetFlags(event);
     let keycode = CGEventGetIntegerValueField(event, KEYCODE_FIELD);
-    let recording = APP
+    let (recording, transcribing) = APP
         .get()
-        .and_then(|app| app.state::<Mutex<AppState>>().lock().ok().map(|s| s.recording))
-        .unwrap_or(false);
+        .and_then(|app| {
+            app.state::<Mutex<AppState>>()
+                .lock()
+                .ok()
+                .map(|s| (s.recording, s.transcribing))
+        })
+        .unwrap_or((false, false));
 
     if etype == KEY_DOWN {
-        if keycode == VK_ESC && recording {
+        // Esc discards a live take or cancels a running transcription.
+        if keycode == VK_ESC && (recording || transcribing) {
             emit_edge(TalkEdge::Escape);
             return event;
         }
