@@ -55,7 +55,7 @@ stop key ──► tail piece queued ──► finish() ──► join_raw (in o
   errors; if every piece is empty the take reports blank audio. Cancel sets a
   flag so queued pieces never reach the engine.
 - **Late start.** The session is installed about 2 s after recording begins, so
-  the 1.5 s Setup mic test never builds a VAD. It catches up on the buffer in
+  the 1.5 s mic test (Settings → Device & permissions, or onboarding) never builds a VAD. It catches up on the buffer in
   one poll.
 - **Imported files** (`transcribe_file`) use the same cutter offline via
   `run_file_transcription`.
@@ -109,7 +109,7 @@ state (`Arc<Mutex<…>>`, `Arc<AtomicBool>`, `mpsc::Sender`).
 ## Frontend (`src/`)
 
 Framework-free TypeScript + Vite: a tiny view router (`renderView`) over
-`Dashboard / Dictate / Models / Setup / History / Dictionary / Insights / Settings`
+`Dictate / History (with a Stats tab) / Dictionary / AI Models / Settings`
 plus a first-run onboarding shell. Second window `overlay.html` / `src/overlay.ts`
 is the always-on-top pill. Tauri `invoke` + event listeners, toasts. No state
 library — module-level caches refreshed from commands.

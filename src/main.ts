@@ -12,7 +12,8 @@ import { mockEnabled, mockState } from "./mockPreview";
 // ---------------------------------------------------------------------------
 
 type Engine = "whisper" | "parakeet";
-type View = "home" | "dictate" | "models" | "setup" | "history" | "dictionary" | "stats" | "settings" | "onboard";
+type View = "dictate" | "models" | "history" | "dictionary" | "settings" | "onboard";
+const VIEWS: View[] = ["dictate", "history", "dictionary", "models", "settings", "onboard"];
 type OnboardStep = "welcome" | "permissions" | "talkkey" | "mictest" | "download";
 type StatsPeriod = "today" | "7d" | "30d" | "all";
 
@@ -275,7 +276,7 @@ interface PermStatus {
 // State
 // ---------------------------------------------------------------------------
 
-let view: View = "home";
+let view: View = "dictate";
 let status: Status | null = null;
 let models: ModelStatus[] = [];
 let textModel: TextModelStatus | null = null;
@@ -291,7 +292,7 @@ let refining = false;
 let lastResult: string | null = null;
 let modelFilter: "all" | Engine = "all";
 let historyQuery = "";
-let homeQuery = "";
+let histTab: "history" | "stats" = "history";
 let dlBars: Record<string, { file: string; pct: number | null }> = {};
 let audioDevices: AudioDeviceInfo[] | null = null;
 let micTest: MicTest | null = null;
@@ -308,29 +309,21 @@ let provider: ProviderStatus | null = null;
 type NavItem = { id: View; label: string; ico: string };
 
 const NAV_MAIN: NavItem[] = [
-  { id: "home", label: "Dashboard", ico: "home" },
   { id: "dictate", label: "Dictate", ico: "mic" },
   { id: "history", label: "History", ico: "clock" },
   { id: "dictionary", label: "Dictionary", ico: "book" },
-  { id: "stats", label: "Insights", ico: "chart" },
   { id: "models", label: "AI Models", ico: "cpu" },
 ];
 const NAV_FOOT: NavItem[] = [
-  { id: "setup", label: "Setup", ico: "check" },
   { id: "settings", label: "Settings", ico: "gear" },
 ];
 
 const ICO: Record<string, string> = {
-  home: `<path d="M4 10.5 12 3l8 7.5V21H4z"/><path d="M9 21v-7h6v7"/>`,
   mic: `<path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/>`,
   cpu: `<rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/><rect x="9" y="9" width="6" height="6" rx="1"/>`,
-  check: `<circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/>`,
   clock: `<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>`,
   book: `<path d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z"/><path d="M6 3v16"/>`,
-  chart: `<path d="M4 19V5M4 19h16M8 16v-5M12 16V8M16 16v-3"/>`,
   gear: `<circle cx="12" cy="12" r="3"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/>`,
-  search: `<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>`,
-  copy: `<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M4 16V6a2 2 0 0 1 2-2h10"/>`,
   trash: `<path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/>`,
   play: `<path d="m8 5 11 7-11 7V5z"/>`,
   pause: `<path d="M8 5h3v14H8zM13 5h3v14h-3z"/>`,
@@ -342,7 +335,7 @@ function ico(name: string): string {
 }
 
 function navBtn(n: NavItem): string {
-  return `<button data-nav="${n.id}" class="${view === n.id ? "active" : ""}">${ico(n.ico)}<span>${n.label}</span></button>`;
+  return `<button data-nav="${n.id}" class="${view === n.id ? "active" : ""}"${view === n.id ? ` aria-current="page"` : ""}>${ico(n.ico)}<span>${n.label}</span></button>`;
 }
 
 const EMPTY_DAY: DayBucket = { dictations: 0, words: 0, audio_secs: 0, raw_words: 0, dict_hits: 0 };
@@ -497,17 +490,6 @@ function fmtClock(sec: number): string {
   const m = Math.floor(s / 60);
   const r = s % 60;
   return `${m}:${r.toString().padStart(2, "0")}`;
-}
-
-function fmtCompact(n: number): string {
-  if (n < 1000) return n.toLocaleString();
-  const [v, suffix]: [number, string] = n >= 1_000_000 ? [n / 1_000_000, "M"] : [n / 1000, "K"];
-  return `${v >= 10 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}${suffix}`;
-}
-
-function fmtClockTime(ts: number): string {
-  if (!ts) return "";
-  return new Date(ts * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }).toLowerCase();
 }
 
 function dayHeading(ts: number): string {
@@ -696,7 +678,7 @@ async function refreshHistory(): Promise<void> {
   if (h) {
     history = h;
     if (view === "history") renderHistoryList();
-    if (view === "stats" || view === "home" || view === "dictate") renderView();
+    if (view === "dictate") renderView();
   }
 }
 
@@ -704,7 +686,7 @@ async function refreshStats(): Promise<void> {
   const s = await call<UsageStats>("get_stats");
   if (s) {
     usage = s;
-    if (view === "stats" || view === "home") renderView();
+    if (view === "history" && histTab === "stats") renderView();
   }
 }
 
@@ -734,7 +716,7 @@ async function refreshAudioDevices(): Promise<void> {
   const d = await call<AudioDeviceInfo[]>("get_audio_devices");
   if (d) {
     audioDevices = d;
-    if (view === "setup" || view === "onboard" || view === "settings") renderView();
+    if (view === "onboard" || view === "settings") renderView();
   }
 }
 
@@ -773,7 +755,7 @@ async function finishOnboarding(): Promise<void> {
   const res = await call<Settings>("set_settings", { settings: { ...settings, onboarded: true } });
   if (res) {
     settings = res;
-    view = "home";
+    view = "dictate";
     render();
   }
 }
@@ -857,6 +839,13 @@ function talkHold(): boolean {
     mode === "hold" &&
     (settings?.hotkey_key ?? (isMac ? "Fn" : "RightCtrl")) !== "CtrlAltSpace"
   );
+}
+
+/** Imperative talk-key instruction for the hero banner: "Hold Fn" / "Double-tap Fn" / "Press Right Ctrl". */
+function talkInstruction(): string {
+  if (talkHold()) return `Hold ${talkKey()}`;
+  const k = talkKey();
+  return k.startsWith("double-tap ") ? `Double-tap ${k.slice("double-tap ".length)}` : `Press ${k}`;
 }
 
 /** Lightweight tick: update footer + dictate bits without clobbering forms. */
@@ -1013,6 +1002,7 @@ function meter(label: string, value: number): string {
 
 function viewDictate(): string {
   const speech = activeSpeech();
+  const ready = speech.ready;
   const last = lastResult
     ? `<div class="card"><h3>Last result</h3><div class="result-box">${esc(lastResult)}</div>
        <div class="row" style="margin-top:10px"><button class="ghost small" id="copy-last">Copy</button></div></div>`
@@ -1037,7 +1027,19 @@ function viewDictate(): string {
       ? ` • Using <b>${esc(speech.name)}</b> (${esc(speech.engineLabel)})`
       : ` • Using <b>${esc(speech.name)}</b>${speech.languages ? ` (${esc(speech.languages)})` : ""}`
     : "";
+  const heroTalk = esc(talkInstruction());
   return `
+    <div class="greeting">${greeting()}</div>
+    <div class="hero-banner">
+      <h2>${ready ? `Dictate anywhere on ${isMac ? "macOS" : "Windows"}` : "Set up DictFlow in a minute"}</h2>
+      <p>${
+        ready
+          ? speech.online
+            ? `${heroTalk} and speak. Audio is transcribed by <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}.`
+            : `${heroTalk} and speak. Text lands in the focused app. Everything stays on this PC.`
+          : "Download a speech model first. After that, dictation is fully offline."
+      }</p>
+    </div>
     <h1>Dictate</h1>
     <p class="page-sub">${
       speech.online
@@ -1272,82 +1274,16 @@ function historyFiltered(): HistoryItem[] {
   return history.filter((h) => h.text.toLowerCase().includes(q));
 }
 
-function viewSetup(): string {
-  const soundSettingsLabel = isMac ? "System Settings → Sound" : "Windows Sound settings";
-  const devRows =
-    audioDevices === null
-      ? `<div class="empty">Click Refresh to list microphones.</div>`
-      : audioDevices.length === 0
-        ? `<div class="empty">No input devices found — ${isMac
-            ? "grant Microphone access in System Settings → Privacy &amp; Security → Microphone, then click Refresh."
-            : "check the Windows microphone privacy toggle below."}</div>`
-        : audioDevices
-            .map(
-              (d) => `<button class="dict-row device-pick${d.is_selected ? " selected" : ""}" data-pick-mic="${esc(d.name)}"><div class="dict-rule"><b>${esc(d.name)}</b>
-                <span class="muted"> — ${d.sample_rate ? `${(d.sample_rate / 1000).toFixed(1)} kHz, ${d.channels}ch` : "unavailable"}</span></div>
-                ${d.is_selected ? `<span class="badge">selected</span>` : d.is_default ? `<span class="badge">default</span>` : ""}</button>`
-            )
-            .join("");
-  const verdict = !micTest
-    ? ""
-    : !micTest.callbacks
-      ? `<p style="color:var(--amber)">Stream opened on <b>${esc(micTest.device)}</b> but zero audio frames arrived. Likely: another app holds the mic exclusively (quit voice apps, retest), or the default endpoint is dead — pick a working mic in ${soundSettingsLabel}.</p>`
-      : micTest.peak > 0.02
-        ? `<p style="color:var(--green)">Microphone working — <b>${esc(micTest.device)}</b> at ${(micTest.sample_rate / 1000).toFixed(1)} kHz, peak ${(micTest.peak * 100).toFixed(0)}% over ${micTest.duration_secs.toFixed(1)}s.</p>`
-        : `<p style="color:var(--amber)">Frames arrive from <b>${esc(micTest.device)}</b> but only silence (peak ${(micTest.peak * 100).toFixed(1)}%) — unmute the mic and raise its input level in ${soundSettingsLabel}.</p>`;
-  const speech = activeSpeech();
-  const modelOk = speech.ready;
-  const micPermNote = isMac
-    ? `<p class="muted">macOS asks for microphone permission the first time DictFlow records.
-       Grant it in <b>System Settings → Privacy &amp; Security → Microphone</b> if the dialog didn't appear.</p>`
-    : `<p class="muted">Windows guards the mic with one global toggle:
-       <b>Settings → Privacy &amp; security → Microphone → Let desktop apps access your microphone</b> must be ON.</p>`;
-  const autoPasteNote = isMac
-    ? `<p class="muted">Auto-paste uses Cmd+V. Enable Accessibility below so DictFlow can paste into the app you were typing in.</p>`
-    : `<p class="muted">No accessibility permission needed on Windows — Ctrl+V injection always works.
-       Toggle it in Settings → Auto-paste.</p>`;
-  const macPerms = isMac ? `
-    <div class="card"><h3>macOS permissions</h3>
-      <p class="muted">Same two grants SpeakType uses. Click <b>Enable</b> — allow the macOS prompt, then toggle <b>DictFlow</b> in the Accessibility list (not Terminal). Dev builds from the terminal are wrapped as DictFlow.app so they can appear there.</p>
-      ${permRow("microphone", "Microphone", "Capture your voice for dictation.", !!perms?.microphone)}
-      ${permRow("accessibility", "Accessibility", "Fn talk key + paste Cmd+V. Look for DictFlow in the app list.", !!perms?.accessibility)}
-      ${isMac ? permRow("input_monitoring", "Input Monitoring", "Stops the Globe key from opening the emoji panel while DictFlow is open.", !!perms?.input_monitoring) : ""}
-      ${perms?.talk_key_live ? `<p class="talk-live">Talk key is live — hold Fn to dictate.</p>` : perms?.accessibility ? `<p class="talk-live muted">Accessibility granted — attaching the talk key…</p>` : ""}
-    </div>` : "";
-  return `
-    <h1>Setup</h1>
-    <p class="page-sub">${isMac ? "Enable permissions, then pick a microphone." : "Everything here is a check — no extra permissions needed on Windows."}</p>
-    ${macPerms}
-    <div class="card"><h3>1 · Microphone</h3>
-      ${micPermNote}
-      <p class="muted">DictFlow captures from: <b>${esc(status?.audio_device ?? "none found")}</b>
-      ${settings?.audio_device ? ` (preferred: ${esc(settings.audio_device)})` : isMac ? " (system default)" : " (Windows default)"}.</p>
-      <div class="row spaced">
-        <button class="ghost small" id="mic-use-default">${isMac ? "Use system default" : "Use Windows default"}</button>
-        <button class="small" id="mic-refresh">Refresh devices</button>
-        <button class="small" id="mic-open-settings">Open microphone settings</button>
-        <button class="small" id="mic-test" ${micTesting ? "disabled" : ""}>${micTesting ? "Testing… speak now" : `${ico("mic")} Test microphone (1.5s)`}</button>
-      </div>
-      ${verdict}
-      ${devRows}
-    </div>
-    <div class="card"><h3>2 · Auto-paste</h3>
-      ${autoPasteNote}
-    </div>
-    <div class="card"><h3>3 · Speech model</h3>
-      <p>${
-        modelOk
-          ? `<b>${esc(speech.name)}</b> ready${speech.online ? ` via ${esc(speech.engineLabel)}` : ""}.`
-          : "No model ready yet."
-      }</p>
-      <button class="small ghost" id="setup-models">Open AI Models</button>
-    </div>`;
-}
-
 function viewHistory(): string {
-  return `
-    <h1>History</h1>
+  const tabs = `<div class="filter-tabs" id="hist-tabs">
+    <button class="${histTab === "history" ? "active" : ""}" data-hist-tab="history">History</button>
+    <button class="${histTab === "stats" ? "active" : ""}" data-hist-tab="stats">Stats</button>
+  </div>`;
+  const head = `<h1>History</h1>
     <p class="page-sub">${history.length} dictation${history.length === 1 ? "" : "s"} stored on this device only.</p>
+    ${tabs}`;
+  if (histTab === "stats") return `${head}${historyStats()}`;
+  return `${head}
     <div class="card"><div class="row">
       <input type="text" id="hist-q" placeholder="Search transcripts…" value="${esc(historyQuery)}" style="flex:1;min-width:200px">
       <button class="danger-ghost small" id="hist-clear">Clear all</button>
@@ -1363,11 +1299,19 @@ function renderHistoryList(): void {
     box.innerHTML = `<div class="empty">Nothing here yet — dictate something first.</div>`;
     return;
   }
-  box.innerHTML = items
-    .map((h) => {
-      const idx = history.indexOf(h);
-      const used = historyModelLabel(h.model);
-      return `<div class="hist-item">
+  const groups: { head: string; items: { h: HistoryItem; idx: number }[] }[] = [];
+  for (const h of items) {
+    const head = dayHeading(h.date_unix);
+    const last = groups[groups.length - 1];
+    if (!last || last.head !== head) groups.push({ head, items: [] });
+    groups[groups.length - 1].items.push({ h, idx: history.indexOf(h) });
+  }
+  box.innerHTML = groups
+    .map(
+      (g) => `<div class="timeline-head"><span>${g.head}</span></div>${g.items
+        .map(({ h, idx }) => {
+          const used = historyModelLabel(h.model);
+          return `<div class="hist-item">
         <div class="hist-text">${esc(h.text)}</div>
         <div class="hist-meta">
           <span>${fmtDate(h.date_unix)}</span>
@@ -1386,7 +1330,9 @@ function renderHistoryList(): void {
           <button class="small" id="corr-add">Add to dictionary</button>
         </div>` : ""}
       </div>`;
-    })
+        })
+        .join("")}`
+    )
     .join("");
   refreshPlayLabels();
 }
@@ -1497,87 +1443,8 @@ function heatmapHtml(): string {
     </div>`;
 }
 
-function viewHome(): string {
-  const all = periodTotals("all");
-  const { current } = streakInfo();
-  const wpm = calcWpm(all.words, all.audio_secs);
-  const q = homeQuery.trim().toLowerCase();
-  const items = (q ? history.filter((h) => h.text.toLowerCase().includes(q)) : history).slice(0, 60);
-  const speech = activeSpeech();
-  const ready = speech.ready;
-  const groups: { head: string; items: { h: HistoryItem; idx: number }[] }[] = [];
-  for (const h of items) {
-    const head = dayHeading(h.date_unix);
-    const last = groups[groups.length - 1];
-    if (!last || last.head !== head) groups.push({ head, items: [] });
-    groups[groups.length - 1].items.push({ h, idx: history.indexOf(h) });
-  }
-  const search = `<div class="timeline-search">${ico("search")}<input type="text" id="home-q" placeholder="Search" value="${esc(homeQuery)}"></div>`;
-  const feed = groups.length
-    ? groups
-        .map(
-          (g, gi) => `<div class="timeline-head"><span>${g.head}</span>${gi === 0 ? search : ""}</div>${g.items
-            .map(
-              ({ h, idx }) => `<div class="tl-row">
-            <div class="tl-time">${fmtClockTime(h.date_unix)}</div>
-            <div class="tl-text">${esc(h.text)}</div>
-            <div class="tl-actions"><button class="icon-only" data-copy-hist="${idx}" title="Copy">${ico("copy")}</button></div>
-          </div>`
-            )
-            .join("")}`
-        )
-        .join("")
-    : `<div class="timeline-head"><span>TODAY</span>${search}</div>
-       <div class="empty">${q ? "No matches." : `Nothing yet — hold ${esc(talkKey())} and speak.`}</div>`;
-  return `
-    <div class="home">
-      <div class="home-feed">
-        <div class="greeting">${greeting()}</div>
-        <div class="hero-banner">
-          <h2>${ready ? `Dictate anywhere on ${isMac ? "macOS" : "Windows"}` : "Set up DictFlow in a minute"}</h2>
-          <p>${
-            ready
-              ? speech.online
-                ? `Hold ${esc(talkKey())} and speak. Audio is transcribed by <b>${esc(speech.name)}</b> via ${esc(speech.engineLabel)}.`
-                : `Hold ${esc(talkKey())} and speak. Text lands in the focused app. Everything stays on this PC.`
-              : "Download a speech model first. After that, dictation is fully offline."
-          }</p>
-          <div><button class="light" id="${ready ? "hero-dictate" : "goto-models"}">${ready ? "Start now" : "Open AI Models"}</button></div>
-        </div>
-        ${feed}
-      </div>
-      <aside class="home-rail">
-        <div class="rail-stat"><div class="n">${fmtCompact(all.words)}</div><div class="c">total words</div></div>
-        <div class="rail-stat"><div class="n">${wpm || "—"}</div><div class="c">wpm</div></div>
-        <div class="rail-stat"><div class="n">${current || 0}</div><div class="c">day streak</div></div>
-        <div class="rail-card">
-          <h4>${ready ? esc(speech.name) : "No model yet"}</h4>
-          <p>${
-            ready
-              ? speech.online
-                ? `Hold the talk key in any app. Speech uses ${esc(speech.engineLabel)} (${esc(speech.name)}).`
-                : "Hold the talk key in any app. Text never leaves this PC."
-              : "Download a model from AI Models to start dictating offline."
-          }</p>
-          <button class="accent small" id="goto-history">View history</button>
-        </div>
-      </aside>
-    </div>`;
-}
-
-function viewStats(): string {
+function historyStats(): string {
   const t = periodTotals(statsPeriod);
-  const perModel = new Map<string, number>();
-  history.forEach((h) => {
-    const key = h.model || "unknown";
-    perModel.set(key, (perModel.get(key) ?? 0) + 1);
-  });
-  const rows = [...perModel.entries()]
-    .map(([id, n]) => {
-      const used = historyModelLabel(id);
-      return `<div class="dict-row"><div class="dict-rule">${esc(used.name || "unknown")}</div><b>${n}</b></div>`;
-    })
-    .join("");
   const { current, longest } = streakInfo();
   const chips: [StatsPeriod, string][] = [
     ["today", "Today"],
@@ -1587,10 +1454,9 @@ function viewStats(): string {
   ];
   const chartDays = statsPeriod === "30d" || statsPeriod === "all" ? 30 : 7;
   return `
-    <h1>Insights</h1>
-    <p class="page-sub">Minutes, pace, and time saved. Lifetime numbers survive Clear all.</p>
+    <p class="muted" style="margin:0 0 16px">Minutes, pace, and time saved. Lifetime numbers survive Clear all.</p>
     <div class="filter-tabs" id="stats-period">
-      ${chips.map(([id, l]) => `<button class="${statsPeriod === id ? "active" : ""}" data-period="${id}">${l}</button>`).join("")}
+      ${chips.map(([id, l]) => `<button class="${statsPeriod === id ? "active" : ""}" aria-pressed="${statsPeriod === id}" data-period="${id}">${l}</button>`).join("")}
     </div>
     ${heroTiles(t)}
     <div class="card">
@@ -1602,10 +1468,62 @@ function viewStats(): string {
       <h3>Activity</h3>
       <p class="week-sub">Current streak ${current} day${current === 1 ? "" : "s"} · longest ${longest}.</p>
       ${heatmapHtml()}
-    </div>
-    <div class="card"><h3>Dictations per model</h3>
-      <p class="week-sub">From History (last ${history.length} saved takes), not the lifetime ledger.</p>
-      ${rows || `<div class="empty">No data yet.</div>`}
+    </div>`;
+}
+
+function devicePermissionsCard(micOpts: string): string {
+  const soundSettingsLabel = isMac ? "System Settings → Sound" : "Windows Sound settings";
+  const devRows =
+    audioDevices === null
+      ? `<div class="empty">Click Refresh to list microphones.</div>`
+      : audioDevices.length === 0
+        ? `<div class="empty">No input devices found — ${isMac
+            ? "grant Microphone access in System Settings → Privacy &amp; Security → Microphone, then click Refresh."
+            : "check the Windows microphone privacy toggle below."}</div>`
+        : audioDevices
+            .map(
+              (d) => `<button class="dict-row device-pick${d.is_selected ? " selected" : ""}" data-pick-mic="${esc(d.name)}"><div class="dict-rule"><b>${esc(d.name)}</b>
+                <span class="muted"> — ${d.sample_rate ? `${(d.sample_rate / 1000).toFixed(1)} kHz, ${d.channels}ch` : "unavailable"}</span></div>
+                ${d.is_selected ? `<span class="badge">selected</span>` : d.is_default ? `<span class="badge">default</span>` : ""}</button>`
+            )
+            .join("");
+  const verdict = !micTest
+    ? ""
+    : !micTest.callbacks
+      ? `<p style="color:var(--amber)">Stream opened on <b>${esc(micTest.device)}</b> but zero audio frames arrived. Likely: another app holds the mic exclusively (quit voice apps, retest), or the default endpoint is dead — pick a working mic in ${soundSettingsLabel}.</p>`
+      : micTest.peak > 0.02
+        ? `<p style="color:var(--green)">Microphone working — <b>${esc(micTest.device)}</b> at ${(micTest.sample_rate / 1000).toFixed(1)} kHz, peak ${(micTest.peak * 100).toFixed(0)}% over ${micTest.duration_secs.toFixed(1)}s.</p>`
+        : `<p style="color:var(--amber)">Frames arrive from <b>${esc(micTest.device)}</b> but only silence (peak ${(micTest.peak * 100).toFixed(1)}%) — unmute the mic and raise its input level in ${soundSettingsLabel}.</p>`;
+  const micPermNote = isMac
+    ? `<p class="muted">macOS asks for microphone permission the first time DictFlow records.
+       Grant it in <b>System Settings → Privacy &amp; Security → Microphone</b> if the dialog didn't appear.</p>`
+    : `<p class="muted">Windows guards the mic with one global toggle:
+       <b>Settings → Privacy &amp; security → Microphone → Let desktop apps access your microphone</b> must be ON.</p>`;
+  const macPerms = isMac ? `
+      <h3>macOS permissions</h3>
+      <p class="muted">Same two grants SpeakType uses. Click <b>Enable</b> — allow the macOS prompt, then toggle <b>DictFlow</b> in the Accessibility list (not Terminal). Dev builds from the terminal are wrapped as DictFlow.app so they can appear there.</p>
+      ${permRow("microphone", "Microphone", "Capture your voice for dictation.", !!perms?.microphone)}
+      ${permRow("accessibility", "Accessibility", "Fn talk key + paste Cmd+V. Look for DictFlow in the app list.", !!perms?.accessibility)}
+      ${isMac ? permRow("input_monitoring", "Input Monitoring", "Stops the Globe key from opening the emoji panel while DictFlow is open.", !!perms?.input_monitoring) : ""}
+      ${perms?.talk_key_live ? `<p style="color:var(--green);margin:8px 0 0">Talk key is live — hold Fn to dictate.</p>` : perms?.accessibility ? `<p class="muted" style="margin:8px 0 0">Accessibility granted — attaching the talk key…</p>` : ""}
+    ` : "";
+  return `
+    <div class="card"><h3>Device &amp; permissions</h3>
+    ${macPerms}
+    <h3 style="margin-top:${isMac ? "28px" : "0"}">Microphone</h3>
+      ${micPermNote}
+      <div class="set-row"><div><b>Input device</b><div class="desc">Leave as ${isMac ? "system" : "Windows"} default, or pin a headset. If that device is unplugged, the next take falls back automatically.</div></div>
+        <select id="set-mic">${micOpts}</select></div>
+      <p class="muted">DictFlow captures from: <b>${esc(status?.audio_device ?? "none found")}</b>
+      ${settings?.audio_device ? ` (preferred: ${esc(settings.audio_device)})` : isMac ? " (system default)" : " (Windows default)"}.</p>
+      <div class="row" style="margin-bottom:12px">
+        <button class="ghost small" id="mic-use-default">${isMac ? "Use system default" : "Use Windows default"}</button>
+        <button class="small" id="mic-refresh">Refresh devices</button>
+        <button class="small" id="mic-open-settings">Open microphone settings</button>
+        <button class="small" id="mic-test" ${micTesting ? "disabled" : ""}>${micTesting ? "Testing… speak now" : `${ico("mic")} Test microphone (1.5s)`}</button>
+      </div>
+      ${verdict}
+      ${devRows}
     </div>`;
 }
 
@@ -1642,6 +1560,7 @@ function viewSettings(): string {
   return `
     <h1>Settings</h1>
     <p class="page-sub">Everything stays on this PC. No accounts, no telemetry.</p>
+    ${devicePermissionsCard(micOpts)}
     <div class="card"><h3>Transcription</h3>
       <div class="set-row"><div><b>Model</b><div class="desc">${
         speech.online
@@ -1663,10 +1582,6 @@ function viewSettings(): string {
         <select id="set-hotkey">${hotkeyOpts}</select></div>
       <div class="set-row"><div><b>Mode</b><div class="desc">${isMac ? `<b>Hold</b>: hold to record, release to stop. <b>Tap toggle</b>: tap once to start, tap again to stop. <b>Double-tap</b> (Fn only): double-tap to start continuous dictation, tap once to stop — exactly like Apple dictation.` : `Hold: press-and-hold to record, release to transcribe. Toggle: press to start, press again to stop.`}</div></div>
         <select id="set-mode">${modeOpts}</select></div>
-    </div>
-    <div class="card"><h3>Microphone</h3>
-      <div class="set-row"><div><b>Input device</b><div class="desc">Leave as ${isMac ? "system" : "Windows"} default, or pin a headset. If that device is unplugged, the next take falls back automatically.</div></div>
-        <select id="set-mic">${micOpts}</select></div>
     </div>
     <div class="card"><h3>Overlay &amp; shortcuts</h3>
       <div class="set-row"><div><b>Floating pill</b><div class="desc">Always-on-top meter. Click to start or stop. Drag it anywhere on the screen.</div></div>
@@ -1828,15 +1743,12 @@ function renderView(): void {
   const box = document.getElementById("view");
   if (!box) return;
   if (view === "onboard") box.innerHTML = viewOnboard();
-  else if (view === "home") box.innerHTML = viewHome();
   else if (view === "dictate") box.innerHTML = viewDictate();
   else if (view === "models") box.innerHTML = viewModels();
-  else if (view === "setup") box.innerHTML = viewSetup();
   else if (view === "history") {
     box.innerHTML = viewHistory();
-    renderHistoryList();
+    if (histTab === "history") renderHistoryList();
   } else if (view === "dictionary") box.innerHTML = viewDictionary();
-  else if (view === "stats") box.innerHTML = viewStats();
   else box.innerHTML = viewSettings();
   bindView();
   paintStatusBits();
@@ -1862,27 +1774,12 @@ function bindView(): void {
     render();
   });
   (document.getElementById("file-btn") as HTMLButtonElement | null)?.addEventListener("click", transcribeFile);
-  (document.getElementById("goto-history") as HTMLElement | null)?.addEventListener("click", (e) => {
-    e.preventDefault();
-    view = "history";
-    render();
-  });
-  (document.getElementById("hero-dictate") as HTMLButtonElement | null)?.addEventListener("click", () => {
-    view = "dictate";
-    render();
-  });
-  const hq = document.getElementById("home-q") as HTMLInputElement | null;
-  hq?.addEventListener("input", () => {
-    homeQuery = hq.value;
-    const pos = hq.selectionStart;
-    renderView();
-    const next = document.getElementById("home-q") as HTMLInputElement | null;
-    if (next) {
-      next.focus();
-      const caret = pos ?? homeQuery.length;
-      next.setSelectionRange(caret, caret);
+  document.querySelectorAll("[data-hist-tab]").forEach((b) =>
+    (b as HTMLButtonElement).onclick = () => {
+      histTab = (b as HTMLButtonElement).dataset.histTab as typeof histTab;
+      renderView();
     }
-  });
+  );
   document.querySelectorAll("[data-period]").forEach((b) =>
     (b as HTMLButtonElement).onclick = () => {
       statsPeriod = (b as HTMLButtonElement).dataset.period as StatsPeriod;
@@ -1912,7 +1809,7 @@ function bindView(): void {
       if (!kind) return;
       const res = await call<PermStatus>("request_permission", { kind });
       if (res) applyPerms(res);
-      if (view === "setup" || view === "onboard") renderView();
+      if (view === "settings" || view === "onboard") renderView();
     };
   });
   document.querySelectorAll("[data-use]").forEach((b) =>
@@ -2104,7 +2001,7 @@ function bindView(): void {
     const msg = await call<string>("test_llm");
     if (msg !== null) toast(msg, "success");
   });
-  // Setup
+  // Microphone (Settings → Device & permissions, and Onboarding → mic test)
   (document.getElementById("mic-refresh") as HTMLButtonElement | null)?.addEventListener("click", refreshAudioDevices);
   (document.getElementById("mic-open-settings") as HTMLButtonElement | null)?.addEventListener("click", async () => {
     await call("open_mic_settings");
@@ -2112,7 +2009,7 @@ function bindView(): void {
   (document.getElementById("mic-test") as HTMLButtonElement | null)?.addEventListener("click", async () => {
     micTesting = true;
     micTest = null;
-    if (view === "setup" || view === "onboard") renderView();
+    if (view === "settings" || view === "onboard") renderView();
     const res = await call<MicTest>("test_microphone");
     micTesting = false;
     if (res) {
@@ -2120,11 +2017,7 @@ function bindView(): void {
       if (res.peak <= 0.02) toast("Microphone test heard nothing — check mic + privacy toggle", "error");
       else toast("Microphone test OK", "success");
     }
-    if (view === "setup" || view === "onboard") renderView();
-  });
-  (document.getElementById("setup-models") as HTMLButtonElement | null)?.addEventListener("click", () => {
-    view = "models";
-    render();
+    if (view === "settings" || view === "onboard") renderView();
   });
   // History
   const q = document.getElementById("hist-q") as HTMLInputElement | null;
@@ -2135,7 +2028,7 @@ function bindView(): void {
   (document.getElementById("hist-clear") as HTMLButtonElement | null)?.addEventListener("click", async () => {
     await call("clear_history");
     await refreshHistory();
-    toast("History cleared — Insights totals kept", "success");
+    toast("History cleared — Stats totals kept", "success");
   });
   document.querySelectorAll("[data-copy-hist]").forEach((b) =>
     (b as HTMLButtonElement).onclick = () => {
@@ -2287,6 +2180,9 @@ function bindView(): void {
       settings = res;
       await refreshModels();
       await refreshStatus();
+      // Keep audioDevices[].is_selected in sync when #set-mic changes, so the
+      // "selected" badges below the dropdown don't stay stale until Refresh.
+      await refreshAudioDevices();
       renderView();
     }
   };
@@ -2379,8 +2275,13 @@ async function boot(): Promise<void> {
     audioDevices = demo.audioDevices;
     perms = demo.perms;
     lastResult = demo.lastResult;
-    if (demo.view) view = demo.view as View;
-    if (view === "stats") statsPeriod = "7d";
+    const v = demo.view as View | null;
+    if (v && VIEWS.includes(v)) view = v;
+    if (view === "history") {
+      const tab = new URLSearchParams(location.search).get("tab");
+      histTab = tab === "stats" ? "stats" : "history";
+    }
+    if (view === "history" && histTab === "stats") statsPeriod = "7d";
     render();
     return;
   }
@@ -2454,7 +2355,7 @@ async function boot(): Promise<void> {
 
   await listen<PermStatus>("dictflow://permissions", (e) => {
     applyPerms(e.payload);
-    if (view === "setup" || view === "onboard" || view === "settings") renderView();
+    if (view === "settings" || view === "onboard") renderView();
   });
 
   setInterval(refreshStatus, 2000);

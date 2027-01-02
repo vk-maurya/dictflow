@@ -24,7 +24,7 @@ line `segmented take (...)` after each dictation; it shows the pause source
 - [ ] Say "draft an email to Sam" pause "telling him I will be late" pause
       "cheers, Alex": result is a composed email.
 - [ ] A list dictated across a pause keeps its numbering.
-- [ ] A 1 s mic test in Setup does not log a segmenter line.
+- [ ] A 1 s mic test in Settings → Device & permissions does not log a segmenter line.
 
 ## Edge cases
 

@@ -41,7 +41,7 @@ Settings, models, and history live in
 Default talk key is **Right Ctrl**. Change it in **Settings** to Left Ctrl,
 Scroll Lock, F9, or Ctrl+Alt+Space. Hold-to-talk or toggle.
 
-Confirm the mic in **Setup** if a take is silent.
+Confirm the mic in **Settings → Device & permissions** if a take is silent.
 
 ## What you get
 
@@ -61,13 +61,13 @@ Confirm the mic in **Setup** if a take is silent.
 - **Refine selection** — select text anywhere, press **Alt+1**, and it is
   rephrased by the cleanup model and pasted back in place. Also re-dictate
   the last take with **Shift+Alt+Z** (paste) and **Shift+Alt+X** (copy).
-- **App** — Dashboard, Dictate, History (with playback), Dictionary,
-  Insights, AI Models, Setup, Settings. Tray icon, auto-start, update check.
+- **App** — Dictate, History (with playback and a Stats tab), Dictionary,
+  AI Models, Settings. Tray icon, auto-start, update check.
 
 ## Permissions
 
 - **Microphone** — Windows Settings → Privacy & security → Microphone →
-  *Let desktop apps access your microphone*. Use **Setup** to test devices.
+  *Let desktop apps access your microphone*. Use **Settings → Device & permissions** to test devices.
 - **Auto-paste** — no extra grant on Windows (no Accessibility prompt).
 
 ## Build from source
