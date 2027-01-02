@@ -318,9 +318,10 @@ pub(crate) struct TranscriptResult {
 
 /// P0 rules passes that the S1 pipeline doesn't cover, run before it:
 /// dictionary command fixes (an entry whose replacement is a spoken command is
-/// expanded so the command pass can act on it) → spoken punctuation/lists →
-/// spoken numbers → digits → English email compose. Returns the processed text
-/// plus whether an email layout short-circuited the rest of the pipeline.
+/// expanded so the command pass can act on it) → spoken numbers → digits →
+/// spoken punctuation/lists → conversational repairs (`clean::repair`, single
+/// owner) → English email compose. Returns the processed text plus whether an
+/// email layout short-circuited the rest of the pipeline.
 pub(crate) fn rules_preprocess(
     raw_text: &str,
     language: &str,
@@ -332,12 +333,16 @@ pub(crate) fn rules_preprocess(
     // "%" first and `fifty percent` could never become `50%`.
     let with_numbers = numbers::apply_spoken_numbers(&cmd_fixed);
     let formatted = format::apply_offline_format(&with_numbers);
+    // Repairs run on every dictation, after format (so spoken commands such as
+    // "comma" have already become punctuation) and before email compose /
+    // dictionary / S1 / clean. `clean::clean` also runs them, idempotently.
+    let repaired = clean::repair(&formatted, language);
     if language == "en" || language == "auto" {
-        if let Some(mail) = email::compose_email(&formatted) {
+        if let Some(mail) = email::compose_email(&repaired) {
             return (mail, true);
         }
     }
-    (formatted, false)
+    (repaired, false)
 }
 
 pub(crate) fn polish_preset<'a>(cleanup: &str, preset: &'a str, custom: &str) -> &'a str {
@@ -677,9 +682,10 @@ pub(crate) fn postprocess(
         text::sort_dictionary(&mut dictionary);
         let _ = text::save_dictionary(&input.data_dir, &dictionary);
     }
-    // S1 already handles fillers and punctuation. Rules remain the fallback,
-    // including the conversational repair cues from clean.rs ("actually",
-    // "I mean", "no sorry").
+    // S1 already handles fillers and punctuation. Rules remain the fallback;
+    // conversational repairs ("actually", "I mean", "no sorry") already ran in
+    // `rules_preprocess` via `clean::repair` and are re-applied here
+    // idempotently with fillers and destutter.
     if normalized.is_none() {
         match input.cleanup.as_str() {
             "light" | "medium" | "full" | "high" => out = clean::clean(&out, &input.language),
@@ -768,6 +774,40 @@ mod tests {
             &[],
         );
         assert!(!is_email);
+    }
+
+    #[test]
+    fn preprocess_runs_single_owner_repairs_before_email() {
+        // Repairs are owned by clean::repair and run in the rules pass on every
+        // dictation, before email compose and before cleanup.
+        let (out, is_email) = rules_preprocess("the meeting is at 5 actually 3", "en", &[]);
+        assert_eq!(out, "the meeting is at 3");
+        assert!(!is_email);
+
+        let (out, _) = rules_preprocess("blue I mean red", "en", &[]);
+        assert_eq!(out, "red");
+
+        let (out, _) = rules_preprocess("I actually enjoyed it", "en", &[]);
+        assert_eq!(out, "I actually enjoyed it");
+
+        let (out, _) = rules_preprocess("I mean it", "en", &[]);
+        assert_eq!(out, "I mean it");
+
+        // The repaired text is what the email layout sees.
+        let (out, is_email) = rules_preprocess(
+            "write an email to Sarah saying the meeting is at 5 actually 3, thanks, Sarah",
+            "en",
+            &[],
+        );
+        assert!(is_email);
+        assert_eq!(
+            out,
+            "Hi Sarah,\n\nThe meeting is at 3.\n\nThanks,\nSarah"
+        );
+
+        // Non-English is gate-protected, matching clean::clean.
+        let (out, _) = rules_preprocess("blue I mean red", "de", &[]);
+        assert_eq!(out, "blue I mean red");
     }
 
     #[test]
@@ -909,6 +949,31 @@ mod tests {
                 expected,
                 "split {split}"
             );
+        }
+    }
+
+    #[test]
+    fn postprocess_repairs_regardless_of_cleanup_level() {
+        // format -> repair happens in rules_preprocess, so repairs land even
+        // when local cleanup is "off" and no model runs.
+        let mut input = test_input();
+        input.polish.llm_enabled = false;
+        for cleanup in ["off", "light", "full"] {
+            input.cleanup = cleanup.to_owned();
+            let cases = [
+                ("the meeting is at 5 actually 3", "the meeting is at 3"),
+                ("blue I mean red", "red"),
+                ("send it to Sam I mean Sarah", "send it to Sarah"),
+                ("I actually enjoyed it", "I actually enjoyed it"),
+                ("I live in Delhi no sorry I live in Ahmedabad", "I live in Ahmedabad"),
+            ];
+            for (raw, expected) in cases {
+                assert_eq!(
+                    postprocess(raw, 1.0, &input).text,
+                    expected,
+                    "cleanup={cleanup} raw={raw:?}"
+                );
+            }
         }
     }
 
